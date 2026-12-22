@@ -8,7 +8,7 @@ import { existsSync, unwatchFile, watchFile } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { acceptUpdate, cacheDir, resolveBinary } from './binary.js';
-import { daemonEnv, McpClient } from './mcp.js';
+import { daemonCommand, McpClient } from './mcp.js';
 import { callKind, callTitle, firstLine, isValidPrefix, publicToolName, specToJsonSchema, toDshSpec, truncate } from './schemas.js';
 import { startUpdates } from './updates.js';
 import { canonicalVersion, compareSemver, parseSemver, PINNED_DONSETCH_VERSION, PLUGIN_VERSION } from './version.js';
@@ -335,9 +335,11 @@ export function apply(ctx, rawConfig = {}) {
         // Never run an unrelated executable from PATH if provisioning failed.
         const stop = cancel ? AbortSignal.any([signal, cancel]) : signal;
         return new Promise((resolve, reject) => {
-            execFile(binPath, ['doctor'], {
+            const command = daemonCommand([binPath, 'doctor']);
+            execFile(command.file, command.args, {
+                ...command.options,
                 encoding: 'utf8', windowsHide: true, timeout: 30_000, maxBuffer: 256 * 1024,
-                signal: stop, killSignal: 'SIGKILL', env: daemonEnv(),
+                signal: stop, killSignal: 'SIGKILL',
             }, (err, out, stderr) => {
                 if (stop.aborted)
                     return reject(new Error('donsetch diagnostics cancelled'));
@@ -397,8 +399,16 @@ export function apply(ctx, rawConfig = {}) {
                     lines.push(`donsetch version: ${booted.client.serverVersion ?? 'unknown'}`);
                 }
                 lines.push('---');
-                if (booted)
-                    lines.push(await runDoctor(booted.bin.path, exec?.signal));
+                if (booted) {
+                    try {
+                        lines.push(await runDoctor(booted.bin.path, exec?.signal));
+                    }
+                    catch (err) {
+                        if (signal.aborted || exec?.signal?.aborted)
+                            throw err;
+                        lines.push(`doctor failed: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                }
                 else
                     lines.push('doctor unavailable until a daemon has started');
                 return { content: [{ type: 'text', text: lines.join('\n') + '\n' }] };

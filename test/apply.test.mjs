@@ -8,7 +8,7 @@
  */
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, utimesSync, existsSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, utimesSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,7 +36,12 @@ before(() => {
   process.env.FAKE_RAW_LOG = join(artifact, 'raw.log')
   process.env.FAKE_BOOT_LOG = bootLog
   process.env.FAKE_URL_ARGS_LOG = urlArgsLog
-  process.env.DONSETCH_BIN = process.platform === 'win32' ? join(HERE, 'fake-mcp-server.cmd') : FAKE
+  if (process.platform === 'win32') {
+    const wrapper = join(artifact, 'DonSeTch & tools.cmd')
+    copyFileSync(join(HERE, 'fake-mcp-server.cmd'), wrapper)
+    copyFileSync(FAKE, join(artifact, 'fake-mcp-server.mjs'))
+    process.env.DONSETCH_BIN = wrapper
+  } else process.env.DONSETCH_BIN = FAKE
   for (const key of ['DONSETCH_CONFIG', 'DONSETCH_CACHE_DIR', 'DONSETCH_PATHS__CACHE_DIR', 'DONSETCH_DSH_PREFIX', 'DONSETCH_NO_CONFIG_FILE']) {
     delete process.env[key]
   }
@@ -165,12 +170,12 @@ test('apply: live config file change restarts the daemon (boot count), tools sta
   apply(harness.ctx, { toolPrefix: 'ds', fallbackToPath: false, callTimeoutMs: 20000 })
   try {
     await harness.waitFor((h) => h.defs().some((d) => d.name === 'ds_echo_tool'), 8000)
+    const previous = findDef(harness, 'ds_echo_tool')
     const bootsBefore = bootCount()
     const now = new Date()
     utimesSync(donsetchConfigPath(), now, now)
-    await harness.waitFor(() => bootCount() > bootsBefore, 12000)
-    // Wait for the restarted daemon to finish booting (execute awaits ensureDaemon)
-    // before inspecting ds_status, avoiding a race with the child's boot log write.
+    // The previous tool can serve requests until the new daemon is ready.
+    await harness.waitFor((h) => h.defs().some((d) => d.name === 'ds_echo_tool' && d !== previous), 12000)
     const echo = findDef(harness, 'ds_echo_tool')
     const result = await echo.execute({ text: 'after-swap' }, { signal: new AbortController().signal })
     assert.equal(result.content[0].text, 'echo:after-swap')
@@ -184,6 +189,7 @@ test('apply: live config file change restarts the daemon (boot count), tools sta
     const statusText = statusOut.content[0].text
     assert.doesNotMatch(statusText, /daemon starting in background/, 'booted daemon must not report starting state')
     assert.match(statusText, /state: daemon running/)
+    assert.match(statusText, /fake doctor ok/)
     assert.doesNotMatch(statusText, /skipping duplicate tool name/, 'restart must refresh tools without duplicate errors')
     assert.match(statusText, /registration failures \(1\):/, 'only the genuinely invalid tool name should be recorded')
   } finally {

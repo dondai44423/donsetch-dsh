@@ -21,6 +21,28 @@ export function daemonEnv() {
     }
     return env;
 }
+/** Native binaries run directly. Windows batch wrappers require cmd.exe.
+ * Pass the path through one quoted environment expansion, with delayed
+ * expansion off. Only fixed subcommands ever enter the command string. */
+export function daemonCommand(cmd, env = daemonEnv()) {
+    const [file, ...args] = cmd;
+    if (!file)
+        throw new Error('missing donsetch executable');
+    if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(file)) {
+        return { file, args, options: { env } };
+    }
+    const [action] = args;
+    if (args.length !== 1 || (action !== 'mcp' && action !== 'doctor') || /["\r\n]/.test(file)) {
+        throw new Error('invalid donsetch wrapper command');
+    }
+    if (!process.env.ComSpec)
+        throw new Error('running a Windows batch wrapper requires ComSpec');
+    return {
+        file: process.env.ComSpec,
+        args: ['/d', '/v:off', '/s', '/c', `""%DSH_DONSETCH_WRAPPER%" ${action}"`],
+        options: { env: { ...env, DSH_DONSETCH_WRAPPER: file }, windowsVerbatimArguments: true },
+    };
+}
 /**
  * The MCP client owns ONE child process at a time. start() spawns and
  * initializes; after an exit the client resets to the stopped state
@@ -127,16 +149,12 @@ export class McpClient {
                 delete env.NODE_V8_COVERAGE;
                 if (underTestRunner)
                     delete env.NODE_OPTIONS;
-                // Windows can only CreateProcess a real executable. A .cmd/.bat
-                // test seam (or a user-supplied wrapper) must route through
-                // cmd.exe; the shipped donsetch.exe never does.
-                const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.opts.cmd[0] ?? '');
-                proc = spawn(this.opts.cmd[0], this.opts.cmd.slice(1), {
+                const command = daemonCommand(this.opts.cmd, env);
+                proc = spawn(command.file, command.args, {
                     stdio: ['pipe', 'pipe', 'pipe'],
-                    env,
                     cwd: this.opts.cwd,
                     windowsHide: true,
-                    ...(useShell ? { shell: true } : {}),
+                    ...command.options,
                 });
             }
             catch (err) {

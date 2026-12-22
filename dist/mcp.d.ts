@@ -31,6 +31,26 @@ export interface McpOptions {
 }
 /** The Rust CLI treats unrelated DONSETCH_* variables as config warnings. */
 export declare function daemonEnv(): NodeJS.ProcessEnv;
+/** Native binaries run directly. Windows batch wrappers require cmd.exe.
+ * Pass the path through one quoted environment expansion, with delayed
+ * expansion off. Only fixed subcommands ever enter the command string. */
+export declare function daemonCommand(cmd: string[], env?: NodeJS.ProcessEnv): {
+    file: string;
+    args: string[];
+    options: {
+        env: NodeJS.ProcessEnv;
+        windowsVerbatimArguments?: undefined;
+    };
+} | {
+    file: string;
+    args: string[];
+    options: {
+        env: {
+            DSH_DONSETCH_WRAPPER: string;
+        };
+        windowsVerbatimArguments: boolean;
+    };
+};
 /**
  * The MCP client owns ONE child process at a time. start() spawns and
  * initializes; after an exit the client resets to the stopped state

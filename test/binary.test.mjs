@@ -297,7 +297,8 @@ test('stable and preview caches do not cross channels', async () => {
 test('the extractor refuses unexpected payloads and duplicate entries before installation', async () => {
   const { extract } = await import('../dist/archive.js')
   const archive = join(artifact, 'unwanted.tar.gz')
-  writeFileSync(join(artifact, 'unwanted'), 'data')
+  // Force rejection while more gunzip chunks are pending.
+  writeFileSync(join(artifact, 'unwanted'), Buffer.alloc(1024 * 1024))
   writeFileSync(join(artifact, 'donsetch'), 'data')
   execFileSync('tar', ['-czf', archive, '-C', artifact, 'unwanted'])
   await assert.rejects(extract(archive, join(artifact, 'unexpected')), /unexpected file/)

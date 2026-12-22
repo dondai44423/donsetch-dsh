@@ -310,8 +310,8 @@ export async function downloadBinary(version: string, options: DownloadOptions =
       const hash = createHash('sha256')
       let bytes = 0
       await get(base, timeoutMs, signal, (response, cancel) =>
-        pipeline(response, async function* (stream) {
-          for await (const chunk of stream as AsyncIterable<Buffer>) {
+        pipeline(response, async function* () {
+          for await (const chunk of response.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
             bytes += chunk.length
             if (bytes > MAX_DOWNLOAD_BYTES) throw new Error('download exceeds 300 MiB')
             hash.update(chunk)

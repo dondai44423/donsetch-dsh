@@ -47,10 +47,11 @@ function entry(header: Buffer): { name: string; size: number } {
 
 export async function extract(tarball: string, dest: string, signal?: AbortSignal): Promise<void> {
   await mkdir(dest, { mode: 0o700 })
+  const unpacked = createGunzip({ chunkSize: 128 * 1024 })
   await pipeline(
     createReadStream(tarball),
-    createGunzip({ chunkSize: 128 * 1024 }),
-    async (stream) => {
+    unpacked,
+    async () => {
       const header = Buffer.alloc(512)
       let offset = 0
       let remaining = 0
@@ -60,7 +61,9 @@ export async function extract(tarball: string, dest: string, signal?: AbortSigna
       let ended = false
       let file: FileHandle | undefined
       try {
-        for await (const chunk of stream as AsyncIterable<Buffer>) {
+        // Let pipeline tear down the streams on failure. Destroying the
+        // iterator first can replace the validation error with AbortError.
+        for await (const chunk of unpacked.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
           total += chunk.length
           if (total > MAX_UNPACKED) throw new Error('extracted release exceeds 512 MiB')
           let pos = 0

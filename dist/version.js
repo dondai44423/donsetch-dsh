@@ -4,7 +4,7 @@
  * parser used for update decisions. No deps.
  */
 /** Bump together with package.json on plugin releases. */
-export const PLUGIN_VERSION = '1.1.3';
+export const PLUGIN_VERSION = '1.1.4';
 /**
  * The donsetch release a fresh plugin install downloads. Auto-update
  * then tracks newer releases per the configured channel; this pin is
@@ -12,6 +12,14 @@ export const PLUGIN_VERSION = '1.1.3';
  * plugin wants a newer baseline.
  */
 export const PINNED_DONSETCH_VERSION = '5.7.17';
+/** Archive digests for the baseline, refreshed by the pin workflow. */
+export const PINNED_ARCHIVES = {
+    'darwin-arm64': 'd339b6376d7f4833675d6c46bde6c0b92a2e53e54c942f2764b98d9fa2e6700f',
+    'darwin-x64': '237f4f1a698118d1c65e8d744b5044cf741c7b37e8f882e7e3c1776dca106f2a',
+    'linux-arm64': 'db7e81d3547b0e8f73a3ac540cd56d1e7943c0be9c2a0cdf7fbad5370f7c8243',
+    'linux-x64': '4bb363c6c10dcedf9d9a0006879d7c097d88d6f817d5449150b7bb2672052c05',
+    'win32-x64': '68d0684aed1a0361a30c9488741e9df346eaeee90566a4e9b98b650049f855c2',
+};
 /** All-numeric characters, base-independent digit check. */
 function isDigit(ch) {
     return ch >= '0' && ch <= '9';
@@ -23,7 +31,9 @@ function isDigit(ch) {
  * it is intentionally conservative.
  */
 export function parseSemver(input) {
-    let s = (input ?? '').trim();
+    if (typeof input !== 'string')
+        return null;
+    let s = input.trim();
     if (!s)
         return null;
     if (s.startsWith('v') || s.startsWith('V'))
@@ -57,6 +67,17 @@ export function parseSemver(input) {
         prerelease,
     };
 }
+/** A validated tag has exactly one spelling on disk, without GitHub's prefix. */
+export function versionString(v) {
+    const pre = v.prerelease.length > 0 ? '-' + v.prerelease.join('.') : '';
+    return `${v.major}.${v.minor}.${v.patch}${pre}`;
+}
+export function canonicalVersion(version) {
+    const parsed = parseSemver(version);
+    if (!parsed)
+        throw new Error('donsetch version is not a valid semver');
+    return versionString(parsed);
+}
 function comparePre(a, b) {
     // Release > prerelease.
     if (a.length === 0 && b.length === 0)
@@ -77,8 +98,12 @@ function comparePre(a, b) {
             continue;
         const xn = /^\d+$/.test(x);
         const yn = /^\d+$/.test(y);
-        if (xn && yn)
-            return Number(x) - Number(y) < 0 ? -1 : 1;
+        if (xn && yn) {
+            const diff = BigInt(x) - BigInt(y);
+            if (diff === 0n)
+                continue;
+            return diff < 0n ? -1 : 1;
+        }
         if (xn)
             return -1; // numeric identifiers sort before alphanumeric
         if (yn)

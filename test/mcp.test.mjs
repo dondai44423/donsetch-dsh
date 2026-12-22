@@ -60,12 +60,12 @@ after(() => {
 
 const { McpClient } = await import('../dist/mcp.js')
 
-const makeClient = (callTimeoutMs = 5000) =>
+const makeClient = (callTimeoutMs = 5000, cancelFile = cancelLog) =>
   new McpClient({
     cmd: [process.execPath, join(HERE, 'fake-mcp-server.mjs'), 'mcp'],
     callTimeoutMs,
     bootTimeoutMs: 5000,
-    env,
+    env: { ...env, FAKE_CANCEL_LOG: cancelFile },
   })
 
 test('boot: initialize + tools/list exposes all eight tools', async () => {
@@ -99,12 +99,14 @@ test('callTool: server-side errors surface as isError', async () => {
 })
 
 test('callTool: per-call timeout rejects without leaking pending state', async () => {
-  const c = makeClient(800)
+  const timeoutLog = join(artifact, 'timeout.log')
+  const c = makeClient(800, timeoutLog)
   await c.start()
   await assert.rejects(() => c.callTool('slow_tool', {}), /timed out/)
   // Client stays usable after a timeout: pending map is clean.
   const result = await c.callTool('echo_tool', { text: 'after' })
   assert.equal(result.content[0].text, 'echo:after')
+  assert.equal(readFileSync(timeoutLog, 'utf8').trim(), '3', 'timeout cancels the actual tool request')
   await c.dispose(300)
 })
 
@@ -153,4 +155,30 @@ test('dispose: shuts the child down and rejects queued work', async () => {
   const settled = await p
   assert.ok(settled instanceof Error)
   assert.equal(c.running, false)
+})
+test('already cancelled work settles before write and split UTF-8 survives the pipe', { timeout: 5000 }, async (t) => {
+  const c = makeClient()
+  t.after(() => c.dispose(300))
+  await Promise.all([c.start(), c.start()])
+  assert.equal(c.tools.filter(tool => tool.name === 'echo_tool').length, 1)
+  await assert.rejects(c.callTool('crash_tool', {}, AbortSignal.abort()), /cancelled/)
+  const value = await c.callTool('echo_tool', { text: 'fragment' })
+  assert.equal(value.content[0].text, '你好')
+})
+
+test('failed initialization terminates even a child that never replies', { timeout: 5000 }, async () => {
+  const c = new McpClient({
+    cmd: [process.execPath, '-e', "process.stdin.resume(); setInterval(() => {}, 1000)"],
+    bootTimeoutMs: 250, callTimeoutMs: 1000,
+  })
+  const started = c.start()
+  const child = c.proc
+  const closed = new Promise(resolve => child.once('close', resolve))
+  try {
+    await assert.rejects(started, /timed out/)
+    await closed
+    assert.equal(c.running, false)
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+  }
 })

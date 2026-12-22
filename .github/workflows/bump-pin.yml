@@ -18,16 +18,19 @@ permissions:
 
 jobs:
   bump:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: donsetch-pin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Update DonSeTch pin
         env:
@@ -58,7 +61,7 @@ jobs:
           version="$(sed -n "s/^export const PINNED_DONSETCH_VERSION = '\\([^']*\\)'.*/\\1/p" src/version.ts)"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add src dist README.md
+          git add src/version.ts dist/version.js dist/version.d.ts
           git commit -m "chore: pin donsetch ${version}"
           git push origin HEAD:main
           # GITHUB_TOKEN pushes do not trigger push workflows.

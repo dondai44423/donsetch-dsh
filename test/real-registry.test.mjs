@@ -11,12 +11,59 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { McpClient } from '../dist/mcp.js'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 
 const BIN = process.env.DONSETCH_BIN?.trim()
 if (!BIN || !existsSync(BIN)) {
   test('real-registry proof', { skip: 'DONSETCH_BIN not set or missing' }, () => {})
 } else {
+  test('real daemon drops an aborted fetch and serves the next request', async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'donsetch-dsh-stop-'))
+    const signal = AbortSignal.timeout(15_000)
+    const client = new McpClient({
+      cmd: [BIN, 'mcp'],
+      callTimeoutMs: 15_000,
+      bootTimeoutMs: 5000,
+      // Only the controlled loopback fixture uses this child process.
+      env: {
+        DONSETCH_CACHE_DIR: temp,
+        DONSETCH_NO_CONFIG_FILE: '1',
+        DONSETCH_CONFIG: undefined,
+        DONSETCH_ALLOW_PRIVATE_EGRESS: '1',
+        DONSETCH_BROWSER__TIER: 'off',
+      },
+    })
+    const server = createServer((req, res) => {
+      if (req.url === '/ok') res.end('<html><body><article>A successful request to a local test page after cancellation.</article></body></html>')
+    })
+    try {
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening', { signal })
+      const url = `http://127.0.0.1:${server.address().port}`
+      await client.start()
+      const ac = new AbortController()
+      const got = once(server, 'request', { signal })
+      const request = client.callTool('web_fetch', { url: url + '/wait', deadline_ms: 30000 }, ac.signal)
+      const [, res] = await Promise.race([got, request.then(() => assert.fail('fetch did not reach the fixture'))])
+      const closed = once(res, 'close', { signal: AbortSignal.timeout(3500) })
+      ac.abort()
+      await assert.rejects(request, /cancelled/)
+      await closed
+      const result = await client.callTool('web_fetch', { url: url + '/ok' }, signal)
+      assert.match(result.content.map(c => c.text).join(''), /page after cancellation/i)
+    } finally {
+      await client.dispose(1000)
+      server.closeAllConnections()
+      server.close()
+      rmSync(temp, { recursive: true, force: true })
+    }
+  })
+
   test('real-registry proof: register, validateArgs, live search through the real pipeline', async () => {
     let cordis = null
     let dshTools = null
@@ -84,20 +131,21 @@ if (!BIN || !existsSync(BIN)) {
     const deadline = Date.now() + 60_000
     let got = []
     while (Date.now() < deadline) {
-      got = ['web_fetch', 'web_search', 'web_crawl', 'status'].map((suffix) => {
+      got = ['web_fetch', 'web_search', 'web_crawl', 'web_screenshot', 'status'].map((suffix) => {
         const name = `donsetch_${suffix}`
         return { name, def: ctx.tools.get(name) }
       }).filter((entry) => entry.def !== undefined)
-      if (got.length === 4) break
+      if (got.length === 5) break
       await new Promise((r) => setTimeout(r, 250))
     }
     try {
-      assert.equal(got.length, 4, `expected the four donsetch tools, got: ${got.map((t) => t.name).join(', ') || '(none)'}`)
+      assert.equal(got.length, 5, `expected the five donsetch tools, got: ${got.map((t) => t.name).join(', ') || '(none)'}`)
 
       const samples = {
         donsetch_web_fetch: { url: 'https://example.com', max_chars: 1000 },
         donsetch_web_search: { query: 'what is the rust programming language', max_results: 3, query_variants: ['rust lang'] },
         donsetch_web_crawl: { url: 'https://example.com', max_pages: 2 },
+        donsetch_web_screenshot: { url: 'https://example.com' },
         donsetch_status: {},
       }
 

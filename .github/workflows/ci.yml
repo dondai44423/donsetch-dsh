@@ -6,24 +6,37 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: build + unit + live parity
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      - name: Verify the committed install matches its sources
+        shell: bash
+        run: |
+          git diff --exit-code -- dist
+          test -z "$(git ls-files --others --exclude-standard dist)"
+      - if: runner.os == 'Linux'
+        run: npm run pack-check
       - name: Live parity against the pinned donsetch release
         run: npm run live
         env:
@@ -45,12 +58,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run build
       - run: npm pack
         shell: bash
@@ -66,7 +81,7 @@ jobs:
         run: |
           $env:PATH = "$env:PNPM_HOME;$env:PATH"
           $env:PNPM_HOME | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          pnpm add --global @deepseek-ai/dsh@0.2.1-rc.5 `
+          pnpm add --global @deepseek-ai/dsh@0.3.0-rc.4 `
             --allow-build=@deepseek-ai/dsh-subprocess-local `
             --allow-build=@google/genai --allow-build=koffi `
             --allow-build=node-pty --allow-build=protobufjs
@@ -86,4 +101,7 @@ jobs:
           if (-not ($config -match 'name: [''"]?@dsh-external/donsetch')) {
             throw 'Packed plugin is missing from the composed profile'
           }
-          $config | Select-String -Pattern '@dsh-external/donsetch|donsetch'
+          if (-not ($config -match 'searchProvider: donsetch') -or -not ($config -match 'fetchProvider: http')) {
+            throw 'Packed plugin did not compose native web providers correctly'
+          }
+          $config | Select-String -Pattern '@dsh-external/donsetch|searchProvider|fetchProvider'

@@ -107,7 +107,9 @@ function droppedConstraintNote(node) {
  * Convert one JSON-Schema node into a dsh value schema. `required` is
  * emitted only when parent grants it (property-map entries).
  */
-function valueSchema(node, required) {
+function valueSchema(node, required, depth = 0) {
+    if (depth > 24)
+        throw new Error('MCP schema exceeds the nesting limit');
     const raw = isPlainObject(node) ? node : null;
     const out = {};
     const note = raw !== null ? droppedConstraintNote(raw) : null;
@@ -126,7 +128,7 @@ function valueSchema(node, required) {
     if (oneOf !== null) {
         const branches = [];
         for (const branch of oneOf) {
-            const converted = valueSchema(branch, false);
+            const converted = valueSchema(branch, false, depth + 1);
             if (Object.keys(converted).length > 0)
                 branches.push(converted);
         }
@@ -146,27 +148,21 @@ function valueSchema(node, required) {
             const addl = !Object.hasOwn(raw ?? {}, 'additionalProperties') || raw.additionalProperties !== false;
             out.additionalProperties = addl;
             if (raw !== null && isPlainObject(raw.properties)) {
-                const props = {};
+                const props = Object.create(null);
                 for (const [name, child] of Object.entries(raw.properties)) {
                     const childRequired = Array.isArray(raw.required) && raw.required.includes(name);
-                    const converted = valueSchema(child, childRequired);
+                    const converted = valueSchema(child, childRequired, depth + 1);
                     if (Object.keys(converted).length > 0)
                         props[name] = converted;
                 }
                 if (Object.keys(props).length > 0)
-                    out.properties = props;
+                    out.properties = { ...props };
             }
             return out;
         }
         case 'array': {
             out.type = 'array';
-            if (raw !== null && raw.items !== undefined) {
-                const converted = valueSchema(raw.items, false);
-                if (Object.keys(converted).length > 0)
-                    out.items = converted;
-                else
-                    out.items = { type: 'json' };
-            }
+            out.items = valueSchema(raw?.items, false, depth + 1);
             return out;
         }
         default: {
@@ -206,7 +202,7 @@ function enumMatches(entry, type) {
  */
 export function toDshSpec(rawSchema) {
     const raw = isPlainObject(rawSchema) ? rawSchema : {};
-    const result = {};
+    const result = Object.create(null);
     if (isPlainObject(raw.properties)) {
         for (const [name, child] of Object.entries(raw.properties)) {
             const required = Array.isArray(raw.required) && raw.required.includes(name);
@@ -220,9 +216,11 @@ export function toDshSpec(rawSchema) {
         }
     }
     if (Object.keys(result).length === 0) {
+        if (raw.type === 'object' && isPlainObject(raw.properties))
+            return {};
         return { input: { type: 'json' } };
     }
-    return result;
+    return { ...result };
 }
 /**
  * Project the author form (see the module header) into the JSON Schema
@@ -238,7 +236,7 @@ export function specToJsonSchema(spec) {
     return propertyMapToJsonSchema(spec, 'parameters');
 }
 function propertyMapToJsonSchema(spec, path) {
-    const properties = {};
+    const properties = Object.create(null);
     const required = [];
     for (const [name, value] of Object.entries(isPlainObject(spec) ? spec : {})) {
         const violation = valueSchemaViolation(value, `${path}.${name}`, true);
@@ -253,7 +251,7 @@ function propertyMapToJsonSchema(spec, path) {
         if (isRequired === true)
             required.push(name);
     }
-    return { type: 'object', properties, ...(required.length > 0 ? { required } : {}) };
+    return { type: 'object', properties: { ...properties }, ...(required.length > 0 ? { required } : {}) };
 }
 /** Convert one author-form value schema node into a JSON Schema node. */
 function nodeToJsonSchema(node, path) {

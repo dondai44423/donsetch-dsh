@@ -75,6 +75,7 @@ test('apply registers the donsetch provider and one search flows through the dae
     const provider = web.providers.get('donsetch')
     assert.equal(provider.id, 'donsetch')
     assert.equal(provider.available(), true)
+    await assert.rejects(provider.search({ query: 'aborted' }, AbortSignal.abort()), { code: 'WEB_ABORTED' })
 
     const result = await provider.search({ query: 'rust language', maxResults: 3 })
     assert.equal(result.truncated, false)
@@ -96,6 +97,18 @@ test('apply registers the donsetch provider and one search flows through the dae
   } finally {
     await handle.dispose()
   }
+})
+
+test('manual disposal unregisters the provider and late injection cannot resurrect it', async () => {
+  const web = fakeWebSeam()
+  const handle = apply(fakeCtx({web}))
+  await handle.dispose()
+  assert.equal(web.providers.size, 0)
+  let inject
+  const late = apply(fakeCtx({ inject: (_, fn) => { inject = fn } }))
+  await late.dispose()
+  inject({ get: () => web })
+  assert.equal(web.providers.size, 0)
 })
 
 test('a daemon error result becomes a provider error carrying a code', async () => {

@@ -1,9 +1,3 @@
-/**
- * Binary provisioning: resolve an existing donsetch binary, download
- * and SHA256-verify one from GitHub Releases when missing, extract it
- * (system tar, present on every supported OS), and check for newer
- * releases on a throttled schedule. No deps.
- */
 import { type Semver } from './version.js';
 interface PlatformInfo {
     key: string;
@@ -14,43 +8,41 @@ export declare const PLATFORM: PlatformInfo;
 export declare function cacheDir(): string;
 export declare function binDir(version: string): string;
 export declare function binaryAt(version: string): string;
-/** Latest installed version under the cache, or null. */
+/** Executable, accepted installs in the cache. */
 export declare function installedVersions(): Semver[];
 export interface ResolvedBinary {
     path: string;
     version: string;
     source: 'release' | 'path';
+    fallback?: string;
 }
 export interface DownloadOptions {
     /** Timeouts in ms. */
     timeoutMs?: number;
     onProgress?(state: string): void;
+    signal?: AbortSignal;
+    channel?: 'stable' | 'latest';
+    /** Digest from the release discovery response, when available. */
+    digest?: string;
+    /** Exclude a new update from normal boots until its handshake succeeds. */
+    pending?: boolean;
 }
+export declare function acceptUpdate(version: string): void;
 export declare function resolveBinary(pinned: string, allowPathFallback: boolean, options?: DownloadOptions): Promise<ResolvedBinary>;
-/**
- * Download the pinned release asset, verify its .sha256 sidecar,
- * extract to its own versioned dir, and atomically swap it in.
- */
+/** Verify before extraction. A failed or interrupted update stays invisible to ordinary boots. */
 export declare function downloadBinary(version: string, options?: DownloadOptions): Promise<string>;
-export interface HttpResult {
-    ok: boolean;
-    status: number;
-    /** Drain and discard the body, releasing the socket. */
-    drain(): Promise<void>;
-    /** Full body text, capped; rejects when the cap is exceeded. */
-    text(maxBytes: number): Promise<string>;
-    /** Async-iterable body chunks. */
-    [Symbol.asyncIterator](): AsyncIterator<Buffer>;
-}
+export type UpdateChannel = 'stable' | 'latest';
 export interface UpdateInfo {
     current: string;
     latest: string;
     newer: boolean;
+    checkedAt: number;
+    digest?: string;
 }
-/**
- * Update check, throttled to `intervalHours`. Never throws: update
- * failures must not block tool service. Returns null when nothing
- * new on the channel.
- */
-export declare function checkForUpdate(currentVersion: string, channel: 'stable' | 'latest', intervalHours: number): Promise<UpdateInfo | null>;
+/** Cache successful discovery per channel and origin, never the decision to
+ * install. A failed download can retry without spending another API request. */
+export declare function checkForUpdate(current: string, channel: UpdateChannel, intervalHours: number, options?: {
+    signal?: AbortSignal;
+    warn?: (message: string) => void;
+}): Promise<UpdateInfo>;
 export {};

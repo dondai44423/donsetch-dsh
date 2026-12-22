@@ -274,3 +274,16 @@ test('wire: scalar enum/const survive the projection', () => {
   assert.equal(wire.properties.lock.const, 'x')
   assertWireSchema(wire, 'enum tool')
 })
+
+
+test('empty parameters stay empty, array items can be open, and special property names remain data', () => {
+  assert.deepEqual(toDshSpec({ type: 'object', properties: {} }), {})
+  const schema = JSON.parse('{"properties":{"__proto__":{"type":"string"},"rows":{"type":"array"}}}')
+  const wire = specToJsonSchema(toDshSpec(schema))
+  assert.equal(Object.hasOwn(wire.properties, '__proto__'), true)
+  assert.equal(wire.properties.__proto__.type, 'string')
+  assert.deepEqual(wire.properties.rows, { type: 'array', items: {} })
+  const deep = { type: 'array' }
+  deep.items = deep
+  assert.throws(() => toDshSpec({ properties: { deep } }), /nesting limit/)
+})

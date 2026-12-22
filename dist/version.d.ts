@@ -4,7 +4,7 @@
  * parser used for update decisions. No deps.
  */
 /** Bump together with package.json on plugin releases. */
-export declare const PLUGIN_VERSION = "1.1.3";
+export declare const PLUGIN_VERSION = "1.1.4";
 /**
  * The donsetch release a fresh plugin install downloads. Auto-update
  * then tracks newer releases per the configured channel; this pin is
@@ -12,6 +12,8 @@ export declare const PLUGIN_VERSION = "1.1.3";
  * plugin wants a newer baseline.
  */
 export declare const PINNED_DONSETCH_VERSION = "5.7.17";
+/** Archive digests for the baseline, refreshed by the pin workflow. */
+export declare const PINNED_ARCHIVES: Readonly<Record<string, string>>;
 export interface Semver {
     major: number;
     minor: number;
@@ -26,6 +28,9 @@ export interface Semver {
  * it is intentionally conservative.
  */
 export declare function parseSemver(input: string): Semver | null;
+/** A validated tag has exactly one spelling on disk, without GitHub's prefix. */
+export declare function versionString(v: Semver): string;
+export declare function canonicalVersion(version: string): string;
 /** -1 / 0 / 1. Non-semver inputs compare as "older than everything". */
 export declare function compareSemver(a: string, b: string): number;
 /** True when `candidate` is strictly newer than `current`. */

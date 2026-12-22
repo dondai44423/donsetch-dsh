@@ -37,9 +37,12 @@ before(() => {
   process.env.FAKE_BOOT_LOG = bootLog
   process.env.FAKE_URL_ARGS_LOG = urlArgsLog
   process.env.DONSETCH_BIN = process.platform === 'win32' ? join(HERE, 'fake-mcp-server.cmd') : FAKE
+  for (const key of ['DONSETCH_CONFIG', 'DONSETCH_CACHE_DIR', 'DONSETCH_PATHS__CACHE_DIR', 'DONSETCH_DSH_PREFIX', 'DONSETCH_NO_CONFIG_FILE']) {
+    delete process.env[key]
+  }
   process.env.DONSETCH_DSH_HOME = homeDir
   mkdirSync(dirname(donsetchConfigPath()), { recursive: true })
-  writeFileSync(donsetchConfigPath(), '{"hello":1}\n')
+  writeFileSync(donsetchConfigPath(), '# initial config\n')
   mkdirSync(dirname(donsetchKeysPath()), { recursive: true })
   process.env.DONSETCH_DSH_AUTOUPDATE = 'off'
   chmodSync(FAKE, 0o755)
@@ -76,7 +79,7 @@ function assertRegistryClean(def, label) {
   }
 }
 
-test('apply: registers tools with prefix, skips invalid names, swaps status tool out when healthy', async () => {
+test('apply: registers prefixed tools, skips invalid names and keeps status when healthy', async () => {
   const harness = makeHarness()
   apply(harness.ctx, { toolPrefix: 'ds', fallbackToPath: false, callTimeoutMs: 5000, bootTimeoutMs: 5000 })
   await harness.waitFor((h) => h.defs().some((d) => d.name === 'ds_echo_tool'), 8000)
@@ -107,6 +110,10 @@ test('apply: registers tools with prefix, skips invalid names, swaps status tool
   // Error mapping: server isError becomes a thrown Error.
   const fail = findDef(harness, 'ds_fail_tool')
   await assert.rejects(() => fail.execute({}, { signal: new AbortController().signal }), /boom: upstream refused/)
+
+  const image = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(100000) }
+  const renderedImage = echo.output.render({}, { content: [image], structuredContent: { path: 'capture.png' } })
+  assert.deepEqual(renderedImage, [{ type: 'text', text: 'Image saved to capture.png' }])
 
   // Presentation cards exist for the native feel.
   const view = echo.presentCall({ text: 'hello' })
@@ -373,3 +380,20 @@ function makeHarness() {
     },
   }
 }
+
+test('config paths match the CLI and honor its environment overrides', () => {
+  const previous = { config: process.env.DONSETCH_CONFIG, cache: process.env.DONSETCH_CACHE_DIR }
+  try {
+    delete process.env.DONSETCH_CONFIG
+    assert.match(donsetchConfigPath(), /donsetch[\\/]donsetch\.toml$/)
+    process.env.DONSETCH_CONFIG = join(homeDir, 'custom.toml')
+    process.env.DONSETCH_CACHE_DIR = join(homeDir, 'custom-cache')
+    assert.equal(donsetchConfigPath(), process.env.DONSETCH_CONFIG)
+    assert.equal(donsetchKeysPath(), join(process.env.DONSETCH_CACHE_DIR, 'byok-keys.json'))
+  } finally {
+    if (previous.config === undefined) delete process.env.DONSETCH_CONFIG
+    else process.env.DONSETCH_CONFIG = previous.config
+    if (previous.cache === undefined) delete process.env.DONSETCH_CACHE_DIR
+    else process.env.DONSETCH_CACHE_DIR = previous.cache
+  }
+})

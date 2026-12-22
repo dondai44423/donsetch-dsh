@@ -29,6 +29,8 @@ export interface McpOptions {
     /** Test seam: extra env vars. */
     env?: NodeJS.ProcessEnv;
 }
+/** The Rust CLI treats unrelated DONSETCH_* variables as config warnings. */
+export declare function daemonEnv(): NodeJS.ProcessEnv;
 /**
  * The MCP client owns ONE child process at a time. start() spawns and
  * initializes; after an exit the client resets to the stopped state
@@ -45,19 +47,16 @@ export declare class McpClient {
     private pending;
     private buffer;
     private stderrTail;
-    private stdinError;
-    private stopped;
+    private starting;
     constructor(options: McpOptions);
     get running(): boolean;
     get healthy(): boolean;
-    /**
-     * Values are stringified here so configuration can only hand us
-     * JSON-safe payloads; avoids JSON.stringify throwing mid-request.
-     */
+    /** Fail locally instead of leaving an over-limit frame without a matching reply. */
     private write;
     private makeRequest;
     /** Spawn a fresh child, handshake, and pull tools/list. */
     start(): Promise<void>;
+    private launch;
     private initialize;
     private listTools;
     /**
@@ -65,10 +64,10 @@ export declare class McpClient {
      * server to stop the in-flight work, not just abandon it.
      */
     callTool(name: string, args: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<McpResult>;
-    /** Stderr ring buffer: last 8 KiB of diagnostics, for status output. */
+    /** Bounded diagnostics for the host, never forwarded into tool errors. */
     stderrTailText(): string;
-    /** Graceful shutdown: end stdin, TERM, then KILL after grace. */
+    private rejectPending;
+    /** Close stdin first so the daemon can clean up its browser sessions. */
     dispose(graceMs?: number): Promise<void>;
-    /** Instant, brutal teardown for config-swap respawns. */
     kill(): void;
 }

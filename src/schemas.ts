@@ -110,7 +110,8 @@ function droppedConstraintNote(node: Record<string, unknown>): string | null {
  * Convert one JSON-Schema node into a dsh value schema. `required` is
  * emitted only when parent grants it (property-map entries).
  */
-function valueSchema(node: unknown, required: boolean): Record<string, unknown> {
+function valueSchema(node: unknown, required: boolean, depth = 0): Record<string, unknown> {
+  if (depth > 24) throw new Error('MCP schema exceeds the nesting limit')
   const raw = isPlainObject(node) ? node : null
   const out: Record<string, unknown> = {}
 
@@ -129,7 +130,7 @@ function valueSchema(node: unknown, required: boolean): Record<string, unknown> 
   if (oneOf !== null) {
     const branches: Record<string, unknown>[] = []
     for (const branch of oneOf) {
-      const converted = valueSchema(branch, false)
+      const converted = valueSchema(branch, false, depth + 1)
       if (Object.keys(converted).length > 0) branches.push(converted)
     }
     if (branches.length >= 2) {
@@ -148,23 +149,19 @@ function valueSchema(node: unknown, required: boolean): Record<string, unknown> 
       const addl = !Object.hasOwn(raw ?? {}, 'additionalProperties') || raw!.additionalProperties !== false
       out.additionalProperties = addl
       if (raw !== null && isPlainObject(raw.properties)) {
-        const props: Record<string, unknown> = {}
+        const props: Record<string, unknown> = Object.create(null)
         for (const [name, child] of Object.entries(raw.properties)) {
           const childRequired = Array.isArray(raw.required) && raw.required.includes(name)
-          const converted = valueSchema(child, childRequired)
+          const converted = valueSchema(child, childRequired, depth + 1)
           if (Object.keys(converted).length > 0) props[name] = converted
         }
-        if (Object.keys(props).length > 0) out.properties = props
+        if (Object.keys(props).length > 0) out.properties = { ...props }
       }
       return out
     }
     case 'array': {
       out.type = 'array'
-      if (raw !== null && raw.items !== undefined) {
-        const converted = valueSchema(raw.items, false)
-        if (Object.keys(converted).length > 0) out.items = converted
-        else out.items = { type: 'json' }
-      }
+      out.items = valueSchema(raw?.items, false, depth + 1)
       return out
     }
     default: {
@@ -199,7 +196,7 @@ function enumMatches(entry: unknown, type: string): boolean {
  */
 export function toDshSpec(rawSchema: unknown): Record<string, unknown> {
   const raw = isPlainObject(rawSchema) ? rawSchema : {}
-  const result: Record<string, unknown> = {}
+  const result: Record<string, unknown> = Object.create(null)
   if (isPlainObject(raw.properties)) {
     for (const [name, child] of Object.entries(raw.properties)) {
       const required = Array.isArray(raw.required) && raw.required.includes(name)
@@ -212,9 +209,10 @@ export function toDshSpec(rawSchema: unknown): Record<string, unknown> {
     }
   }
   if (Object.keys(result).length === 0) {
+    if (raw.type === 'object' && isPlainObject(raw.properties)) return {}
     return { input: { type: 'json' } }
   }
-  return result
+  return { ...result }
 }
 
 /**
@@ -232,7 +230,7 @@ export function specToJsonSchema(spec: Record<string, unknown>): Record<string, 
 }
 
 function propertyMapToJsonSchema(spec: unknown, path: string): Record<string, unknown> {
-  const properties: Record<string, unknown> = {}
+  const properties: Record<string, unknown> = Object.create(null)
   const required: string[] = []
   for (const [name, value] of Object.entries(isPlainObject(spec) ? spec : {})) {
     const violation = valueSchemaViolation(value, `${path}.${name}`, true)
@@ -246,7 +244,7 @@ function propertyMapToJsonSchema(spec: unknown, path: string): Record<string, un
     properties[name] = nodeToJsonSchema(node, `${path}.${name}`)
     if (isRequired === true) required.push(name)
   }
-  return { type: 'object', properties, ...(required.length > 0 ? { required } : {}) }
+  return { type: 'object', properties: { ...properties }, ...(required.length > 0 ? { required } : {}) }
 }
 
 /** Convert one author-form value schema node into a JSON Schema node. */

@@ -1,236 +1,330 @@
 [
   {
     "name": "web_fetch",
-    "description": "Fetch one URL (or a batch) as clean markdown : use when you have a specific URL to read. To find URLs use web_search; for whole sites use web_crawl.\n\nURL forms: a URL · an L-handle from earlier fetch output ([text](LxK7mP2q) → fetch LxK7mP2q) · an S-handle from search (fetch the S-handle shown next to a result) · an array of up to 12 for ONE parallel batch call (share a budget with budget_tokens).\n\nPick the CHEAPEST reading mode for the job:\n- Verification question (\"does it mention X?\") → must_contain=\"X\" (or /regex/) : returns MATCH/NO-MATCH + ≤3 excerpts, ~60 tokens.\n- Don't know where it is in a long page → toc=true (outline with section ids+sizes) → section=\"s3\" or section=\"heading text\" for just that part.\n- Know the topic → focus=\"query\" : only relevant blocks, 50-80% cheaper.\n- Just reading → default full page.\n\nRe-checking a page you fetched before: since_last=true → one-line unchanged verdict, or the section-level diff if it changed (~30 tokens). structuredContent.changed carries the verdict on every fetch.\n\nMulti-page articles (rel=next chains): stitch=true returns the whole article in one call (≤6 parts, *(part N)* markers).\n\nDead links: archive=auto (default) serves the nearest Wayback snapshot, honestly labeled with its age; archive=only skips the live web.\n\nReliability: PDFs (even scanned, ≤100MB) auto-parsed; bot walls auto-escalate to a headless browser, solve, and hand back to fast HTTP; known-walled sites that return decoy content to plain HTTP get an equivalence check (decoy_suspected flag). JS-only pages need actions=[{click|type|press|scroll|wait,...}] : deterministic wait_selector/wait_text beats blind sleeps. image_text=true OCRs content images (infographics/comics).\n\nTime control: deadline_ms caps any fetch (honest deadline error, never a hang). Send _meta.progressToken for per-URL progress on batches. Long output: structuredContent.next_offset → call again with offset.\n\nDomain intelligence: reddit threads/listings, npm/PyPI/crates.io/Go/RubyGems pages, GitHub issues/releases/commits, Stack Overflow, Wikipedia infoboxes and docs sites are auto-restructured from each site's best source (labeled via=adapter:... in structuredContent) : no special params, it just returns clean structure.\n\nResponse: content[0].text = markdown; structuredContent = {status, tier, verdict, content_ok, thin, content_kind (Article|Listing|Forum|Docs|Table|Page), quality 0-1, lang, title, changed, fingerprint, via, stitched, prewarmed_by_search, next_offset, tokens_est, ms, escalation (per-step ms trace), url}. content_ok=false or thin=true = possible JS shell. Errors: isError=true with structuredContent {code (stable: wall.challenge, wall.paywall, guard.ssrf, deadline.hit, content.binary, archive.stale, ...), next_action, escalation} : next_action says exactly what to do next",
+    "description": "Read a page, PDF or feed as Markdown. Cite [meta].url. For ok:false, content_ok:false or thin:true follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nUse original Reddit, GitHub, SO, wiki and registry URLs. Browser fallback is automatic.",
     "inputSchema": {
+      "type": "object",
       "properties": {
-        "actions": {
-          "description": "Browser steps to run BEFORE extraction : page control inside fetch: [{\"do\":\"click\",\"selector\":\"#load-more\"},{\"do\":\"type\",\"selector\":\"input[q]\",\"text\":\"query\"},{\"do\":\"press\",\"key\":\"Enter\"},{\"do\":\"wait_text\",\"text\":\"results\"}]. Steps: wait {ms}, wait_selector {selector,timeout_ms}, wait_text {text,timeout_ms}, click {selector OR text}, hover, type {selector?,text}, press {key: Enter|Tab|Escape|Backspace|ArrowDown|...}, scroll {to: top|bottom|down | px}. Max 16 steps. Actions run in the headless browser (tier auto/2, never 1); after them the page is extracted normally : focus/section/toc still apply. First failing step aborts honestly with per-step results in structuredContent.actions; fix that step and re-run.",
-          "items": {
-            "type": "object"
-          },
-          "type": "array"
-        },
-        "archive": {
-          "description": "Dead-page recovery via the keyless Wayback Machine. auto (default): on hard failure (404/paywall/unsolvable wall) serve the nearest archived snapshot, clearly labeled with its date. only: skip the live fetch, go straight to the archive. off: never.",
-          "enum": [
-            "auto",
-            "only",
-            "off"
-          ],
-          "type": "string"
-        },
-        "budget_tokens": {
-          "description": "Batch mode (array url): total output token budget shared across all results (200-500k). DonSeTch allocates it across pages by size : small pages stay whole, big ones get sliced with a resume note. Without it each page uses max_chars independently.",
-          "type": "integer"
-        },
-        "deadline_ms": {
-          "description": "Hard time budget for this call in ms (500-600000). On expiry: honest deadline error + next_action : never a silent hang. Batch mode: per-URL budget.",
-          "type": "integer"
-        },
-        "focus": {
-          "description": "Relevance query : returns ONLY blocks that score against it, cutting tokens 50-80% on long pages. Scoring is BM25 keyword matching; a cross-encoder pass also catches blocks that use different words, but only on pages of 80 blocks or fewer AND only when the rerank model is already cached from prior search use (plain BM25 otherwise, never a download mid-fetch). If nothing matches, returns the full page with a notice. ALWAYS set when you know what you're looking for : #1 token saver.",
-          "type": "string"
-        },
-        "image_text": {
-          "description": "OCR the page's content images (up to 4) and append an 'image text' section. For infographics/comics/screenshots whose meaning IS the image. Costs extra fetch+compute : only when image content matters.",
-          "type": "boolean"
-        },
-        "links": {
-          "description": "Include [text](url) link URLs. Default false : saves ~30% tokens. Enable only when you need the URLs.",
-          "type": "boolean"
-        },
-        "max_chars": {
-          "description": "Max markdown chars (default 16000). Truncated pages include next_offset for resumption.",
-          "type": "integer"
-        },
-        "media": {
-          "description": "Include image alt text and sources. Default false.",
-          "type": "boolean"
-        },
-        "must_contain": {
-          "description": "Probe mode: verify the page mentions a string/pattern WITHOUT loading it into context. Output = MATCH/NO-MATCH verdict + up to 3 short context excerpts. Case-insensitive substring, or /regex/ (e.g. \"/CVE-2026-\\d+/\"). Full fetch still happens (tiers, walls, PDFs) : only the output collapses. For verification questions, not reading.",
-          "type": "string"
-        },
-        "offset": {
-          "description": "Resume from a previous response's next_offset to continue a truncated page.",
-          "type": "integer"
-        },
-        "section": {
-          "description": "Heading name (substring, case-insensitive) : return only that section. Use after toc to target a specific part.",
-          "type": "string"
-        },
-        "selector": {
-          "description": "CSS selector : extract only from matching elements. Narrows scope precisely.",
-          "type": "string"
-        },
-        "shot": {
-          "description": "File path : saves a PNG screenshot when blocked by interactive captcha. Only fires on captcha walls; not a general screenshot tool.",
-          "type": "string"
-        },
-        "since_last": {
-          "description": "Change check instead of full read: if the page is unchanged since your last fetch, output collapses to a one-line verdict; if changed, you get the section-level delta (added/removed/changed). Refetch without it for full content. Monitoring/re-verification at ~zero tokens.",
-          "type": "boolean"
-        },
-        "stitch": {
-          "description": "Multi-page articles: follow rel=next pagination and return the WHOLE article in one call (up to 6 parts / 48k chars) with *(part N)* markers, instead of re-fetching page by page. Same-host only.",
-          "type": "boolean"
-        },
-        "tier": {
-          "description": "auto (default, always use for real work): HTTP first, auto-escalates to headless browser on bot-walls/JS-shells, auto-detects and parses PDFs. \"1\" (testing): HTTP only, no browser : fails on JS sites. \"2\" (testing): browser directly : slower, skips HTTP entirely.",
-          "enum": [
-            "auto",
-            "1",
-            "2"
-          ],
-          "type": "string"
-        },
-        "toc": {
-          "description": "true = heading outline only, no body text. Read structure first, then target with section or focus.",
-          "type": "boolean"
-        },
         "url": {
           "anyOf": [
             {
               "type": "string"
             },
             {
+              "type": "array",
               "items": {
                 "type": "string"
               },
-              "type": "array"
+              "maxItems": 12
             }
           ],
-          "description": "URL to fetch: http(s) URL, a handle (L/S from earlier results), or an array of up to 12 for one parallel batch call."
+          "description": "Public http(s) URL without credentials or S/L handle. Batch up to 12 in one array for parallel reads with one view and shared max_chars."
+        },
+        "must_contain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8
+            }
+          ],
+          "description": "Presence check: phrase (case/spacing/emphasis ignored), /regex/ (imsx), or up to 8. Returns found ×count, sections (sN), excerpts, or near-miss hint. Verdict match|partial|no_match|unverified. Whole page or section; not with focus/toc/offset/since_last."
+        },
+        "focus": {
+          "type": "string",
+          "description": "Question or keywords: matching passages only, best first, under §sN path, naming absent query words. Miss returns outline. With section, ranks inside that part."
+        },
+        "toc": {
+          "type": "boolean",
+          "description": "Return the heading outline: [sN] ids with sizes, no body. With section, that part's outline only."
+        },
+        "section": {
+          "type": "string",
+          "description": "One part: an sN id from toc, or heading text (exact first, else first containing it). Includes subsections; no match returns the outline."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Continue a cut-off response: its next_offset, with the same url and view arguments."
+        },
+        "max_chars": {
+          "type": "integer",
+          "description": "Most characters returned (default 16000, ~4 per token); longer results end with next_offset. For a url array it is the batch total (default 48000)."
+        },
+        "links": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "urls",
+                "handles"
+              ]
+            }
+          ],
+          "description": "Keep links. true/\"urls\": [text](URL). \"handles\": [text](L-handle) (~50% tokens, usable as url). Off: text only (~30% fewer tokens)."
+        },
+        "since_last": {
+          "type": "boolean",
+          "description": "Change check against your previous read of this url: an unchanged line, or only the changed sections; with no earlier read, the page itself. Not with view arguments."
+        },
+        "image_text": {
+          "type": "boolean",
+          "description": "OCR the first 4 content images into an 'image text' section that every view searches. Slower; only when the evidence is in an image."
+        },
+        "transcript": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "YouTube videos: append timestamped transcript (true for default/English, or lang code like \"es\"). Off by default to save tokens; views search it."
+        },
+        "tier2": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "force",
+            "off"
+          ],
+          "description": "Browser render: auto (wall/shell), force, or off (local only)."
+        },
+        "replay_contract": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "off"
+          ],
+          "description": "Saved API request: auto (may replay), or off (load the page when transport=replay looks wrong)."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Explicit BCP-47 locale (e.g. \"en-US\", \"de-DE\")."
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "description": "Hard time limit in ms (500-600000): a deadline error on expiry, never a hang. Per URL in a batch."
         }
       },
       "required": [
         "url"
       ],
-      "type": "object"
+      "additionalProperties": false
     }
   },
   {
     "name": "web_search",
-    "description": "Web search : returns ranked URLs + titles + snippets. Use to decide WHAT to fetch (web_fetch reads content; this never does).\n\nOne query is the normal path. For an ambiguous, multilingual, exploratory, or hard-to-recall information need, add up to two query_variants: all searches run in parallel and come back as clearly separated result sets, with no automatic rewriting or guessed answers.\n\nResults list random handles: each result shows an S-handle (fetch the S-handle shown next to a result; raw URLs in structuredContent for citation). Domains known to need the browser carry a ⚠ needs-browser hint : pick a faster source or budget time before fetching. A *degraded:* footer names any engines that failed : silent quality loss is visible.\n\nEngines: 10+ keyless backends fused by cross-engine consensus + local semantic reranking (automatic). Verticals via intent: GitHub, Wikipedia, HN, Scholar, news, StackExchange, MDN. BYOK: providers configured via `donsetch keys` (Tavily/Exa/Serper/TinyFish/Parallel/BrightData) take over; structuredContent.provider names what served (null = local keyless).\n\ndeadline_ms caps the whole call (honest deadline error, never a hang).\n\nSingle-query response: numbered markdown list and structuredContent = {intent, weak, cached, elapsed_ms, provider, results:[...], engines:[...]}. Multi-query response: one Search section per query and structuredContent = {query_count, ok, errors, elapsed_ms, searches:[{query, ...single-query fields}]}. Key signals: weak=true = low consensus, treat with care; consensus = independent engines agreeing (authority); engines[].status = per-engine health.\n\nAfter search: fetch the best result via its S-handle : enrichment pre-fetches top results, so the next fetch is near-instant (prewarmed_by_search=true)",
+    "description": "Find ranked sources. Use query_variants for related searches and read=1..3 for page excerpts when snippets are thin. Pass result handles together to web_fetch for full text. Check [meta] for source failures and citation URLs. A snippet supports only what it states.",
     "inputSchema": {
+      "type": "object",
       "properties": {
+        "query": {
+          "type": "string",
+          "description": "Primary search formulation. Include required entities, dates, versions and exclusions; do not include a guessed answer."
+        },
+        "query_variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "description": "Optional array; maximum 2 alternate formulations for the same unmet requirement. Preserve entities and hard constraints; vary vocabulary, terminology, language or answer-bearing phrasing. Omit when no distinct retrieval angle exists."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Optional BCP-47 language tag (en, uk, ne, pt-BR). It selects the answer language; a region subtag is the only way to select a market. Omit for the English default on Latin-script queries; no language or country is inferred from the query's script. An explicit lang uses the local language-aware sources; configured providers are bypassed for that call."
+        },
+        "max_results": {
+          "type": "integer",
+          "description": "Maximum ranked candidates to return (default 7, max 12). Increase only when the returned candidate set is insufficient."
+        },
         "deadline_ms": {
-          "description": "Hard time budget in ms (500-600000). Engines have their own timeouts; this caps the whole call. On expiry: honest deadline error.",
-          "type": "integer"
+          "type": "integer",
+          "description": "Hard time budget in ms (500-600000) for the whole call; per-backend timeouts stay below it. On expiry: an honest deadline error."
+        },
+        "read": {
+          "type": "integer",
+          "description": "Read the top N results (max 3, default 0) within the call's deadline: their snippets become the page's own passage for the query (`page:`), and a follow-up web_fetch of them is served warm. Use when snippets are not enough to choose."
         },
         "intent": {
-          "description": "auto (default) detects from query. code: adds GitHub, HN, StackExchange, MDN verticals. paper: adds Scholar, arXiv. news: adds Google News, HN. entity: adds Wikipedia. web: general only.",
+          "type": "string",
           "enum": [
             "auto",
             "web",
             "code",
             "paper",
             "news",
-            "entity"
+            "entity",
+            "image"
           ],
-          "type": "string"
+          "description": "auto (default) detects from the query. Keyless mode adds first-party sources: code: + GitHub, HN, StackExchange, MDN, crates.io/npm/PyPI for a package name; paper: + OpenAlex, arXiv, Europe PMC (biomedical); news or a recent window ('this week'): + news wire, publisher feeds, HN; entity: + Wikipedia; image: explicit-only Bing Images + DuckDuckGo Images + Wikimedia Commons returning ranked image URLs (pair with contact_sheet:true for an inline PNG grid); web: general only. With a configured provider, intent selects that provider's filters instead (one provider; the keyless verticals do not join)."
         },
-        "max_results": {
-          "description": "Max results (default 7, max 12). The most relevant results almost always live in the top 7. Increase only when results are weak.",
-          "type": "integer"
-        },
-        "query": {
-          "description": "Search query.",
-          "type": "string"
-        },
-        "query_variants": {
-          "description": "Optional alternate formulations of the same information need (max 2). DonSeTch searches the base query and variants in parallel and returns one clearly separated result set per query. Use for ambiguous, multilingual, exploratory, or hard-to-recall searches; never put a guessed answer in a variant.",
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 2,
-          "type": "array"
+        "contact_sheet": {
+          "type": "boolean",
+          "description": "With intent=\"image\", fetch top thumbnails (SSRF-guarded) and return an inline rank-badged 3-column contact-sheet PNG alongside the URLs."
         }
       },
       "required": [
         "query"
       ],
-      "type": "object"
+      "additionalProperties": false
     }
   },
   {
     "name": "web_crawl",
-    "description": "Crawl a site from a seed : for multi-page extraction (docs, API refs, wikis). Single page → web_fetch; finding sites → web_search.\n\nTwo-phase: sitemap discovery (cheap URL inventory) first, then focus-ranked page fetching with adaptive per-host pacing. Docs sites (mkdocs/docusaurus/sphinx/antora) get their nav as the site map automatically.\n\nModes: full (default) = map + content · map = URL inventory only, very cheap : see what a site has before committing · content = BFS from seed, no sitemap (use when sitemap is missing). PDF pages auto-parsed, not skipped.\n\nBudgets: focus (topic) ranks the frontier by BM25-lite link-text/URL-path keyword scoring and crawls only matches : set it whenever you have a topic. max_pages / max_total_chars / deadline_s cap the run; resume tokens continue across calls. since_last=true skips pages unchanged since your last crawl of the site (fingerprint memory : returns only what moved). Send _meta.progressToken for live per-page progress (\"12 pages, 34 queued\"); cancellation stops gracefully and keeps the resume token.\n\nResponse: map (if any) + pages as markdown. structuredContent = {seed, pages:[{url,title,kind,chars,quality}], map, queued, filtered_out, skipped:[{url,reason}], stop, elapsed_s, resume}. stop = FrontierEmpty (done) | MaxPages|CharBudget|DepthLimit|Deadline (budget : resume to continue) | ThrottledOut (site pushed back : wait, then resume) | Cancelled (resume token kept)",
+    "description": "Crawl a known site into a token-bounded digest. Text starts with [meta] JSON: model/plan/job/completion. full (default) returns page cards and pN handles; map/plan are network-light; diff fetches only moved pages; get reads a stored page with no network; sites/forget manage dossiers. Cite page URLs. dataset=true returns schema v3 JSONL.",
     "inputSchema": {
+      "type": "object",
       "properties": {
-        "deadline_s": {
-          "description": "Hard crawl deadline in seconds (default 120, range 5-600). Partial results return after.",
-          "type": "integer"
-        },
-        "exclude_paths": {
-          "description": "Path globs to exclude (e.g. [\"*/tags/*\", \"*/archive/*\"]).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "focus": {
-          "description": "Relevance query : ranks the frontier by BM25-lite keyword scoring over link text + URL path (site-wide IDF from the map inventory when one exists), then crawls only matching pages. No semantic matching before fetch; a link sharing no token with the query is never enqueued. Fetched pages are then focus-filtered as in web_fetch. Essential for large sites; without it the crawl burns budget on noise.",
-          "type": "string"
-        },
-        "include_paths": {
-          "description": "Path globs to include (e.g. [\"/docs/*\"]). Empty = all.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "max_depth": {
-          "description": "Max link depth from seed (default 2). 0 = seed only.",
-          "type": "integer"
-        },
-        "max_pages": {
-          "description": "Max pages to fetch+extract (default 10, cap 200).",
-          "type": "integer"
-        },
-        "max_total_chars": {
-          "description": "Total extracted-char budget across all pages (default 60000, range 4000-500000).",
-          "type": "integer"
+        "url": {
+          "type": "string",
+          "description": "Seed http(s) URL to crawl from; omit when continuing with resume."
         },
         "mode": {
-          "description": "full (default): sitemap map + content. map: URL inventory only (very cheap). content: skip sitemap, BFS from seed.",
+          "type": "string",
           "enum": [
             "full",
             "map",
-            "content"
+            "plan",
+            "run",
+            "get",
+            "diff",
+            "sites",
+            "forget"
           ],
-          "type": "string"
+          "description": "full (default) plans and executes, returning the digest; map returns the site model (sections, families, counts, freshness) without reading a page; plan returns the pages to fetch first, each with a reason, section, cost and a reserve list, without fetching; run spends that plan through the executor and persists a resumable job; get reads a pN handle straight from a job with no network; diff compares the current inventory and per-URL lastmod with the dossier, fetches only changed/new pages and reports removed URLs (use refresh=true to revalidate a warm dossier now); sites lists dossiers and forget removes one."
+        },
+        "explain": {
+          "type": "boolean",
+          "description": "Plan mode: include the bounded candidate table that shows why each family was chosen, reserved, or left to the budget."
+        },
+        "focus": {
+          "type": "string",
+          "description": "Topic or question for selecting relevant pages and passages. Set when the request targets one subject; omit only when the whole site scope is relevant."
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "diff mode: revalidate the inventory now; otherwise the warm dossier may answer within its TTL."
+        },
+        "handle": {
+          "type": "string",
+          "description": "get mode: a pN handle from a run digest, or job:pN."
+        },
+        "job": {
+          "type": "string",
+          "description": "get mode: job id; omit for the newest job."
+        },
+        "section": {
+          "type": "string",
+          "description": "get mode: one heading section of the stored page."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "get mode: continue at this byte offset."
+        },
+        "host": {
+          "type": "string",
+          "description": "forget mode: host or URL whose dossier is removed."
+        },
+        "max_pages": {
+          "type": "integer",
+          "description": "Max pages to fetch+extract (default 10, cap 200); plan mode: pages to plan."
+        },
+        "map_limit": {
+          "type": "integer",
+          "description": "Max URLs in the map's flat URL list (default 120, range 1-50000). The model still covers the whole inventory; a capped list is incomplete."
+        },
+        "max_depth": {
+          "type": "integer",
+          "description": "Max link depth from seed (default 2). 0 = seed only."
+        },
+        "max_total_chars": {
+          "type": "integer",
+          "description": "Total extracted-char budget across all pages (default 60000, range 1-500000)."
         },
         "per_page_max": {
-          "description": "Max markdown chars per page (default 8000, range 400-40000).",
-          "type": "integer"
+          "type": "integer",
+          "description": "Max markdown chars per page (default 8000, range 1-40000)."
         },
-        "respect_robots": {
-          "description": "Obey robots.txt Disallow + crawl-delay (default true).",
-          "type": "boolean"
+        "include_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Path globs to include (e.g. [\"/docs/*\"]). Empty = all."
         },
-        "resume": {
-          "description": "Resume token from a previous response to continue a stopped crawl. Valid for 30 min.",
-          "type": "string"
+        "exclude_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Path globs to exclude (e.g. [\"*/tags/*\", \"*/archive/*\"])."
         },
         "same_host": {
-          "description": "Stay on seed's host (default true). false = follow cross-domain links.",
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Stay on seed's host (default true). false = follow cross-domain links."
+        },
+        "respect_robots": {
+          "type": "boolean",
+          "description": "Obey robots.txt Disallow + crawl-delay (default true)."
+        },
+        "deadline_s": {
+          "type": "integer",
+          "description": "Hard crawl deadline in seconds (default 120, range 1-600). Partial results return after."
         },
         "since_last": {
-          "description": "Delta crawl: skip pages you already fetched in the last 24h (fingerprint on file) : only new/changed pages are fetched and counted. Monitoring and re-crawls at a fraction of the cost.",
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Re-fetch pages and return only new or changed source fingerprints. Prior crawls or fetches supply per-URL baselines. Saves output, not verification requests; use for repeated reads."
         },
+        "dataset": {
+          "type": "boolean",
+          "description": "Dataset mode: return JSON Lines (one JSON object per page) instead of markdown."
+        },
+        "resume": {
+          "type": "string",
+          "description": "Opaque token returned by a stopped crawl. Send it instead of url to continue saved progress; do not invent or alter it. A new crawl requires url and omits resume."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "web_screenshot",
+    "description": "Capture a URL as a rendered PNG in the browser. Returns an image content block and [meta] JSON with path and bytes. The path is server-local; use the inline image on remote clients. Full-page captures can be several MB. Private/loopback URLs are blocked like fetch. Failures return ok:false, code and next_action.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
         "url": {
-          "description": "Seed http(s) URL to crawl from.",
-          "type": "string"
+          "type": "string",
+          "description": "The URL to capture."
+        },
+        "full_page": {
+          "type": "boolean",
+          "description": "Capture the full page height, not just the viewport."
+        },
+        "wait_ms": {
+          "type": "integer",
+          "description": "Extra milliseconds to wait after load, max 5000."
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "description": "Hard time budget in ms (500-600000, default 60000). On expiry: an honest deadline error with next_action, never a silent hang."
         }
       },
       "required": [
         "url"
       ],
-      "type": "object"
+      "additionalProperties": false
     }
   }
 ]

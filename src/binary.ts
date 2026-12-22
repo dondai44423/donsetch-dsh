@@ -1,19 +1,14 @@
-/**
- * Binary provisioning: resolve an existing donsetch binary, download
- * and SHA256-verify one from GitHub Releases when missing, extract it
- * (system tar, present on every supported OS), and check for newer
- * releases on a throttled schedule. No deps.
- */
-
-import { compareSemver, isNewer, parseSemver, type Semver } from './version.js'
-
-import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { request as httpRequest, type IncomingMessage } from 'node:http'
-import { request as httpsRequest } from 'node:https'
+/** Resolve, verify and install native releases without blocking the harness. */
+import { createHash, randomUUID } from 'node:crypto'
+import { accessSync, constants as fsConstants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { extract } from './archive.js'
+import { get, getText } from './http.js'
+import { canonicalVersion, compareSemver, isNewer, parseSemver, PINNED_ARCHIVES, PINNED_DONSETCH_VERSION, versionString, type Semver } from './version.js'
 
 const REPO = 'dondai44423/donsetch'
 // Internal seam: tests point these at a local HTTP fixture. Read at
@@ -63,33 +58,34 @@ export const PLATFORM = platformInfo()
 
 export function cacheDir(): string {
   const env = process.env.DONSETCH_DSH_CACHE_DIR
-  if (env && env.trim()) return env.trim()
+  if (env && env.trim()) return resolve(env.trim())
   const home = process.env.DONSETCH_DSH_HOME?.trim() || homedir()
   return join(home, '.cache', 'donsetch', 'dsh')
 }
 
 export function binDir(version: string): string {
-  return join(cacheDir(), 'bin', version)
+  return join(cacheDir(), 'bin', canonicalVersion(version))
 }
 
 export function binaryAt(version: string): string {
   return join(binDir(version), BINARY_NAME)
 }
 
-/** Latest installed version under the cache, or null. */
+/** Executable, accepted installs in the cache. */
 export function installedVersions(): Semver[] {
   const root = join(cacheDir(), 'bin')
   let entries: string[]
   try {
     entries = readdirSync(root)
-  } catch {
-    return []
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw err
   }
   const out: Semver[] = []
   for (const entry of entries) {
     const parsed = parseSemver(entry)
-    if (parsed === null) continue
-    if (!isRegularFile(join(root, entry, BINARY_NAME))) continue
+    if (parsed === null || entry !== versionString(parsed)) continue
+    if (!cached(entry) || existsSync(join(root, entry, '.pending'))) continue
     out.push(parsed)
   }
   return out
@@ -99,21 +95,31 @@ export interface ResolvedBinary {
   path: string
   version: string
   source: 'release' | 'path'
+  fallback?: string
 }
 
 export interface DownloadOptions {
   /** Timeouts in ms. */
   timeoutMs?: number
   onProgress?(state: string): void
+  signal?: AbortSignal
+  channel?: 'stable' | 'latest'
+  /** Digest from the release discovery response, when available. */
+  digest?: string
+  /** Exclude a new update from normal boots until its handshake succeeds. */
+  pending?: boolean
 }
 
-/**
- * Resolve the binary to run. Order:
- *  1. DONSETCH_BIN env override (absolute or on PATH).
- *  2. The newest verified release binary already in the cache.
- *  3. A fresh download of `pinned` from GitHub Releases, verified.
- *  4. A `donsetch` on PATH, when allowPathFallback (degraded).
- */
+function cached(version: string): boolean {
+  const file = binaryAt(version)
+  return lstatSync(binDir(version), { throwIfNoEntry: false })?.isDirectory() === true &&
+    lstatSync(file, { throwIfNoEntry: false })?.isFile() === true && isExecutableFile(file)
+}
+
+export function acceptUpdate(version: string): void {
+  rmSync(join(binDir(version), '.pending'), { force: true })
+}
+
 function isRegularFile(path: string): boolean {
   try {
     return statSync(path).isFile()
@@ -141,7 +147,7 @@ function findOnPath(name: string): string | null {
       : ['']
   for (const dir of dirs) {
     for (const suffix of suffixes) {
-      const candidate = join(dir, name + suffix)
+      const candidate = resolve(dir, name + suffix)
       if (isExecutableFile(candidate)) return candidate
     }
   }
@@ -149,8 +155,8 @@ function findOnPath(name: string): string | null {
 }
 
 function resolveEnvBinary(spec: string): string | null {
-  if (spec.includes('/') || spec.includes('\\') || isRegularFile(spec)) {
-    return isRegularFile(spec) ? spec : null
+  if (spec.includes('/') || spec.includes('\\')) {
+    return isExecutableFile(spec) ? resolve(spec) : null
   }
   return findOnPath(spec)
 }
@@ -164,42 +170,38 @@ export async function resolveBinary(
   if (env) {
     const resolvedEnv = resolveEnvBinary(env)
     if (resolvedEnv !== null) return { path: resolvedEnv, version: 'env', source: 'path' }
-    throw new Error(`DONSETCH_BIN points at ${env}, which does not exist or is not a file.`)
+    throw new Error(`DONSETCH_BIN points at ${env}, which does not exist, is not a file, or is not executable.`)
   }
 
-  const installed = installedVersions().sort((a, b) => compareSemver(versionString(a), versionString(b)))
-  const newest = installed.length > 0 ? versionString(installed[installed.length - 1]!) : null
-  const newestPath = newest !== null ? binaryAt(newest) : null
-  const hasCached = newest !== null && newestPath !== null && isRegularFile(newestPath)
-  // Honor pinned as a minimum floor while allowing newer auto-updated
-  // installs in the cache to win.
-  if (hasCached && (parseSemver(pinned) === null || !isNewer(pinned, newest))) {
-    return { path: newestPath, version: newest, source: 'release' }
+  pinned = canonicalVersion(pinned)
+  const previews = options.channel === 'latest' || parseSemver(pinned)!.prerelease.length > 0
+  const newest = installedVersions()
+    .filter((v) => previews || !v.prerelease.length)
+    .map(versionString).sort(compareSemver).at(-1)
+  if (newest && !isNewer(pinned, newest)) {
+    return { path: binaryAt(newest), version: newest, source: 'release' }
   }
 
   try {
     const path = await downloadBinary(pinned, options)
     return { path, version: pinned, source: 'release' }
   } catch (err) {
+    options.signal?.throwIfAborted()
     if (!allowPathFallback) throw err
-    if (hasCached) {
-      options.onProgress?.(`donsetch v${pinned} download failed; using cached v${newest}`)
-      return { path: newestPath, version: newest, source: 'release' }
+    const reason = err instanceof Error ? err.message : String(err)
+    if (newest) {
+      options.onProgress?.(`donsetch v${pinned} download failed; using cached v${newest}: ${reason}`)
+      return { path: binaryAt(newest), version: newest, source: 'release', fallback: reason }
     }
     // Last resort: any donsetch already on this machine. Version may
     // lag the plugin's tools; the status tool says so.
     const onPath = whichDonsetch()
     if (onPath !== null) {
       options.onProgress?.('donsetch download failed; using donsetch from PATH (degraded)')
-      return { path: onPath, version: 'path', source: 'path' }
+      return { path: onPath, version: 'path', source: 'path', fallback: reason }
     }
     throw err
   }
-}
-
-function versionString(v: Semver): string {
-  const pre = v.prerelease.length > 0 ? `-${v.prerelease.join('.')}` : ''
-  return `${v.major}.${v.minor}.${v.patch}${pre}`
 }
 
 function whichDonsetch(): string | null {
@@ -232,12 +234,13 @@ function isStaleLock(lock: string, ownerFile: string): boolean {
   }
 }
 
-async function acquireLock(dir: string, timeoutMs: number): Promise<void> {
-  mkdirSync(dir, { recursive: true })
+async function acquireLock(dir: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
   const lock = join(dir, '.install.lock')
   const ownerFile = join(lock, 'owner.pid')
   const start = Date.now()
   for (;;) {
+    signal?.throwIfAborted()
     try {
       mkdirSync(lock)
       try {
@@ -246,7 +249,11 @@ async function acquireLock(dir: string, timeoutMs: number): Promise<void> {
         // Best-effort owner stamp; age check still covers unlabeled locks.
       }
       return
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      if (Date.now() - start > timeoutMs) {
+        throw new Error('timed out waiting for another donsetch install to finish (stale lock?)')
+      }
       if (isStaleLock(lock, ownerFile)) {
         // Rename atomically before removing so two waiters racing to reap the
         // same stale lock cannot delete a fresh lock acquired by the other.
@@ -254,351 +261,160 @@ async function acquireLock(dir: string, timeoutMs: number): Promise<void> {
         try {
           renameSync(lock, graveyard)
           rmSync(graveyard, { recursive: true, force: true })
-        } catch {
-          // Another waiter already reaped or replaced it; retry acquire.
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
         }
         continue
       }
-      if (Date.now() - start > timeoutMs) {
-        throw new Error('timed out waiting for another donsetch install to finish (stale lock?)')
-      }
-      await new Promise((r) => setTimeout(r, 100))
+      await sleep(100, undefined, { signal })
     }
   }
 }
 
 function releaseLock(dir: string): void {
-  try {
-    rmSync(join(dir, '.install.lock'), { recursive: true, force: true })
-  } catch {
-    // Best effort.
-  }
+  rmSync(join(dir, '.install.lock'), { recursive: true, force: true })
 }
 
-/** Extract the .tar.gz with the OS tar (Windows 10 1803+ ships bsdtar). */
-function extract(tarball: string, dest: string): void {
-  mkdirSync(dest, { recursive: true })
-  const r = spawnSync('tar', ['-xzf', tarball, '-C', dest], { encoding: 'utf8', timeout: 120_000 })
-  if (r.error) throw new Error(`tar extraction failed: ${r.error.message}`)
-  if (r.status !== 0) throw new Error(`tar extraction failed: ${(r.stderr || r.stdout || '').trim()}`)
-}
-
-/**
- * Download the pinned release asset, verify its .sha256 sidecar,
- * extract to its own versioned dir, and atomically swap it in.
- */
+/** Verify before extraction. A failed or interrupted update stays invisible to ordinary boots. */
 export async function downloadBinary(version: string, options: DownloadOptions = {}): Promise<string> {
-  const parsed = parseSemver(version)
-  if (parsed === null) throw new Error(`refusing to download donsetch version ${version}: not a valid semver`)
-
+  version = canonicalVersion(version)
+  if (!PLATFORM.supported) throw new Error(`donsetch does not ship a binary for ${PLATFORM.key}`)
   const root = cacheDir()
-  const timeout = options.timeoutMs ?? 120_000
-
-  await acquireLock(root, timeout)
+  const { signal, timeoutMs = 120_000 } = options
+  await acquireLock(root, timeoutMs, signal)
   try {
-    if (!PLATFORM.supported) {
-      throw new Error(
-        `donsetch does not ship a binary for ${PLATFORM.key}. Supported platforms: linux-x64, linux-arm64, darwin-x64, darwin-arm64, win32-x64.`,
-      )
-    }
-    // Already fully installed? Short-circuit (also covers races).
-    const target = binaryAt(version)
-    if (isRegularFile(target)) return target
-
-    const asset = PLATFORM.asset
-    const base = `${releasesBase()}/v${version}/${asset}`
-
-    const tarballResp = await httpGet(`${base}`, timeout).catch(() => null)
-    if (tarballResp === null) throw new Error(`could not reach ${releasesBase()} (network down?) while installing donsetch v${version}`)
-    if (!tarballResp.ok) {
-      await tarballResp.drain()
-      throw new Error(
-        `donsetch does not ship a ${PLATFORM.key} binary for v${version} (release fetch returned HTTP ${tarballResp.status}). Supported platforms: linux-x64, linux-arm64, darwin-x64, darwin-arm64, win32-x64.`,
-      )
-    }
-
-    const sidecarResp = await httpGet(`${base}.sha256`, timeout).catch(() => null)
-    if (sidecarResp === null || !sidecarResp.ok) {
-      if (sidecarResp !== null) await sidecarResp.drain()
-      await tarballResp.drain()
-      throw new Error(`donsetch v${version} ${PLATFORM.key} asset found but its .sha256 sidecar is missing; refusing to install an unverifiable binary`)
-    }
-    let sidecarText: string
+    signal?.throwIfAborted()
+    const finalDir = binDir(version)
+    if (cached(version) && (options.pending || !existsSync(join(finalDir, '.pending')))) return binaryAt(version)
+    const base = `${releasesBase()}/v${version}/${PLATFORM.asset}`
+    let sidecar: string
     try {
-      sidecarText = (await sidecarResp.text(64 * 1024)).trim()
+      sidecar = await getText(`${base}.sha256`, 64 * 1024, timeoutMs, signal)
     } catch (err) {
-      await tarballResp.drain()
-      throw err
+      signal?.throwIfAborted()
+      throw new Error(`donsetch v${version} ${PLATFORM.key} .sha256 unavailable: ${(err as Error).message}; refusing unverifiable download`)
     }
-    const sidecarMatch = /^([a-f0-9]{64})(?:\s|$)/.exec(sidecarText)
-    if (sidecarMatch === null) {
-      await tarballResp.drain()
-      throw new Error(`donsetch v${version} .sha256 sidecar is malformed; refusing to install`)
+    const match = /^([a-f0-9]{64})(?:[ \t]+\*?(\S+))?$/i.exec(sidecar.trim())
+    if (!match || (match[2] && match[2] !== PLATFORM.asset)) throw new Error('malformed or mismatched .sha256 sidecar')
+    const expected = match[1]!.toLowerCase()
+    const pin = version === PINNED_DONSETCH_VERSION ? PINNED_ARCHIVES[PLATFORM.key] : undefined
+    if ((pin && pin !== expected) || (options.digest && options.digest !== expected)) {
+      throw new Error(`SHA256 mismatch between release metadata and sidecar for v${version}`)
     }
-    const expected = sidecarMatch[1]!
 
-    mkdirSync(root, { recursive: true })
-    const tmpDir = join(root, `.tmp-${process.pid}-${Date.now()}`)
-    const tarballPath = join(tmpDir, 'donsetch.tar.gz')
-    const extractDir = join(tmpDir, 'out')
-    mkdirSync(tmpDir, { recursive: true })
-
+    const tmp = mkdtempSync(join(root, '.tmp-'))
+    const archive = join(tmp, 'release.tar.gz')
+    const out = join(tmp, 'out')
     try {
       options.onProgress?.(`downloading donsetch v${version} for ${PLATFORM.key}`)
       const hash = createHash('sha256')
       let bytes = 0
-      const chunks: Buffer[] = []
-      for await (const buf of tarballResp) {
-        bytes += buf.length
-        if (bytes > MAX_DOWNLOAD_BYTES) throw new Error('download exceeds the 300 MB guard; aborting')
-        hash.update(buf)
-        chunks.push(buf)
-      }
-      const digest = hash.digest('hex')
-      if (digest !== expected) {
-        throw new Error(`SHA256 mismatch for donsetch v${version} ${PLATFORM.key}: expected ${expected}, got ${digest}`)
-      }
-      writeFileSync(tarballPath, Buffer.concat(chunks))
-
-      options.onProgress?.(`verifying and extracting donsetch v${version}`)
-      extract(tarballPath, extractDir)
-      const extracted = join(extractDir, BINARY_NAME)
-      if (!isRegularFile(extracted)) {
-        throw new Error(`expected ${BINARY_NAME} after extraction but it is missing; refusing to install`)
-      }
-      if (process.platform !== 'win32') chmodSync(extracted, 0o755)
-      const finalDir = binDir(version)
-      mkdirSync(join(cacheDir(), 'bin'), { recursive: true })
-      if (existsSync(finalDir)) rmSync(finalDir, { recursive: true, force: true })
-      renameSync(extractDir, finalDir)
+      await get(base, timeoutMs, signal, (response, cancel) =>
+        pipeline(response, async function* (stream) {
+          for await (const chunk of stream as AsyncIterable<Buffer>) {
+            bytes += chunk.length
+            if (bytes > MAX_DOWNLOAD_BYTES) throw new Error('download exceeds 300 MiB')
+            hash.update(chunk)
+            yield chunk
+          }
+        }, createWriteStream(archive, { flags: 'wx', mode: 0o600 }), { signal: cancel }))
+      if (hash.digest('hex') !== expected) throw new Error(`SHA256 mismatch for donsetch v${version} ${PLATFORM.key}`)
+      options.onProgress?.(`extracting verified donsetch v${version}`)
+      await extract(archive, out, signal)
+      signal?.throwIfAborted()
+      if (!isExecutableFile(join(out, BINARY_NAME))) throw new Error(`missing executable ${BINARY_NAME} after extraction`)
+      if (options.pending) writeFileSync(join(out, '.pending'), '', { flag: 'wx' })
+      mkdirSync(join(root, 'bin'), { recursive: true, mode: 0o700 })
+      // Move only a broken or incomplete install aside, never a usable version.
+      if (lstatSync(finalDir, { throwIfNoEntry: false })) renameSync(finalDir, join(tmp, 'incomplete'))
+      renameSync(out, finalDir)
       return binaryAt(version)
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true })
+      rmSync(tmp, { recursive: true, force: true })
     }
   } finally {
     releaseLock(root)
   }
 }
 
-export interface HttpResult {
-  ok: boolean
-  status: number
-  /** Drain and discard the body, releasing the socket. */
-  drain(): Promise<void>
-  /** Full body text, capped; rejects when the cap is exceeded. */
-  text(maxBytes: number): Promise<string>
-  /** Async-iterable body chunks. */
-  [Symbol.asyncIterator](): AsyncIterator<Buffer>
-}
-
-function httpResult(res: IncomingMessage): HttpResult {
-  const consumed = { done: false }
-  let streamError: Error | null = null
-  res.on('error', (err) => {
-    streamError = err instanceof Error ? err : new Error(String(err))
-  })
-  res.on('end', () => {
-    consumed.done = true
-  })
-  res.on('close', () => {
-    consumed.done = true
-  })
-  const drain = (): Promise<void> =>
-    new Promise((resolve) => {
-      if (consumed.done || res.destroyed || res.complete) {
-        consumed.done = true
-        resolve()
-        return
-      }
-      consumed.done = true
-      res.resume()
-      res.once('end', resolve)
-      res.once('error', () => resolve())
-      res.once('close', resolve)
-    })
-  return {
-    ok: res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300,
-    status: res.statusCode ?? 0,
-    drain,
-    text(maxBytes: number): Promise<string> {
-      return new Promise((resolve, reject) => {
-        if (streamError !== null) {
-          reject(streamError)
-          return
-        }
-        const chunks: Buffer[] = []
-        let size = 0
-        res.on('data', (chunk: Buffer) => {
-          size += chunk.length
-          if (size > maxBytes) {
-            consumed.done = true
-            res.destroy()
-            reject(new Error(`response body exceeds ${maxBytes} bytes`))
-            return
-          }
-          chunks.push(chunk)
-        })
-        res.on('end', () => {
-          consumed.done = true
-          resolve(Buffer.concat(chunks).toString('utf8'))
-        })
-        res.on('error', reject)
-      })
-    },
-    [Symbol.asyncIterator]() {
-      if (streamError !== null) {
-        const err = streamError
-        return {
-          next: () => Promise.reject(err),
-        }
-      }
-      return res[Symbol.asyncIterator]() as AsyncIterator<Buffer>
-    },
-  }
-}
-
-/**
- * GET with timeout + redirect following, via raw node:http(s). No
- * undici, no pooled sockets: every request owns its socket and the
- * body contract (drain/text/iterate) guarantees release. The timeout
- * covers both response headers and full body transfer so a stalled CDN
- * stream cannot hold the install lock forever.
- */
-function httpGet(url: string, timeoutMs: number): Promise<HttpResult> {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs
-    let settled = false
-    const settleResolve = (value: HttpResult): void => {
-      if (settled) return
-      settled = true
-      resolve(value)
-    }
-    const settleReject = (err: Error): void => {
-      if (settled) return
-      settled = true
-      reject(err)
-    }
-    const makeTimeoutError = (): Error => new Error(`request timed out after ${timeoutMs}ms`)
-    const driver = (target: string, redirectsLeft: number): void => {
-      if (settled) return
-      let parsed: URL
-      try {
-        parsed = new URL(target)
-      } catch {
-        settleReject(new Error(`invalid URL: ${target}`))
-        return
-      }
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) {
-        settleReject(makeTimeoutError())
-        return
-      }
-      let activeRes: IncomingMessage | null = null
-      const mod = parsed.protocol === 'https:' ? httpsRequest : httpRequest
-      const timer = setTimeout(() => {
-        const err = makeTimeoutError()
-        if (activeRes !== null) activeRes.destroy(err)
-        req.destroy(err)
-        settleReject(err)
-      }, remaining)
-      const req = mod(
-        parsed,
-        { method: 'GET', headers: { 'user-agent': 'donsetch-dsh-plugin', accept: '*/*', connection: 'close' } },
-        (res) => {
-          activeRes = res
-          const result = httpResult(res)
-          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            if (redirectsLeft <= 0) {
-              clearTimeout(timer)
-              void result.drain().finally(() => settleReject(new Error('too many redirects')))
-              return
-            }
-            const next = new URL(res.headers.location, parsed).toString()
-            if (next !== target && (next.startsWith('http://') || next.startsWith('https://'))) {
-              void result.drain().finally(() => {
-                clearTimeout(timer)
-                if (!settled) driver(next, redirectsLeft - 1)
-              })
-              return
-            }
-          }
-          const clear = (): void => clearTimeout(timer)
-          res.once('end', clear)
-          res.once('close', clear)
-          settleResolve(result)
-        },
-      )
-      req.on('error', (err) => {
-        clearTimeout(timer)
-        settleReject(err instanceof Error ? err : new Error(String(err)))
-      })
-      req.end()
-    }
-    driver(url, 5)
-  })
-}
-
+export type UpdateChannel = 'stable' | 'latest'
 export interface UpdateInfo {
   current: string
   latest: string
   newer: boolean
+  checkedAt: number
+  digest?: string
 }
 
-/** Fetch the newest suitable release tag; null on network failure. */
-async function fetchLatestTag(channel: 'stable' | 'latest'): Promise<string | null> {
-  try {
-    if (channel === 'stable') {
-      const resp = await httpGet(`${apiBase()}/releases/latest`, 15_000).catch(() => null)
-      if (resp === null || !resp.ok) {
-        if (resp !== null) await resp.drain()
-        return null
-      }
-      const body = (JSON.parse(await resp.text(2 * 1024 * 1024).catch(() => '{}')) ?? {}) as { tag_name?: unknown }
-      if (typeof body.tag_name === 'string') return body.tag_name
-      return null
-    }
-    const resp = await httpGet(`${apiBase()}/releases?per_page=10`, 15_000).catch(() => null)
-    if (resp === null || !resp.ok) {
-      if (resp !== null) await resp.drain()
-      return null
-    }
-    const body = (JSON.parse(await resp.text(2 * 1024 * 1024).catch(() => '[]')) ?? []) as Array<{ tag_name?: unknown; prerelease?: unknown }>
-    for (const release of body) {
-      if (typeof release.tag_name !== 'string') continue
-      if (parseSemver(release.tag_name) === null) continue
-      return release.tag_name
-    }
-    return null
-  } catch {
-    return null
-  }
+const DIGEST = /^[a-f0-9]{64}$/
+interface Release {
+  tag_name?: unknown
+  draft?: boolean
+  prerelease?: boolean
+  assets?: Array<{ name?: string; digest?: string }>
 }
 
-let lastCheckAt = 0
-
-/**
- * Update check, throttled to `intervalHours`. Never throws: update
- * failures must not block tool service. Returns null when nothing
- * new on the channel.
- */
+/** Cache successful discovery per channel and origin, never the decision to
+ * install. A failed download can retry without spending another API request. */
 export async function checkForUpdate(
-  currentVersion: string,
-  channel: 'stable' | 'latest',
-  intervalHours: number,
-): Promise<UpdateInfo | null> {
-  const intervalMs = Math.max(1, intervalHours) * 3600_000
+  current: string, channel: UpdateChannel, intervalHours: number,
+  options: { signal?: AbortSignal; warn?: (message: string) => void } = {},
+): Promise<UpdateInfo> {
+  if (channel !== 'stable' && channel !== 'latest') throw new Error('invalid release channel')
+  current = canonicalVersion(current)
+  const origin = apiBase()
+  const key = createHash('sha256').update(origin).digest('hex').slice(0, 12)
+  const dir = cacheDir()
+  const file = join(dir, `.update-${channel}-${PLATFORM.key}-${key}.json`)
   const now = Date.now()
-  if (now - lastCheckAt < intervalMs) return null
-  lastCheckAt = now
+  options.signal?.throwIfAborted()
   try {
-    const tag = await fetchLatestTag(channel)
-    if (tag === null) return null
-    if (parseSemver(tag) === null) return null
-    if (isNewer(tag, currentVersion)) {
-      return { current: currentVersion, latest: tag, newer: true }
+    const state = lstatSync(file, { throwIfNoEntry: false })
+    if (state?.isFile() && state.size <= 1024) {
+      const { latest, checkedAt, digest } = JSON.parse(readFileSync(file, 'utf8'))
+      const parsed = parseSemver(latest)
+      if (parsed && latest === versionString(parsed) && (channel === 'latest' || !parsed.prerelease.length) &&
+          (digest === undefined || (typeof digest === 'string' && DIGEST.test(digest))) &&
+          Number.isSafeInteger(checkedAt) && checkedAt <= now && now - checkedAt < intervalHours * 3600_000) {
+        return { current, latest, checkedAt, digest, newer: isNewer(latest, current) }
+      }
     }
-    return null
-  } catch {
-    return null
+  } catch (err) {
+    options.warn?.(`ignoring unreadable update cache: ${(err as Error).message}`)
   }
+
+  const endpoint = channel === 'stable' ? 'releases/latest' : 'releases?per_page=10'
+  const json = await getText(`${origin}/${endpoint}`, 2 * 1024 * 1024, 15_000, options.signal)
+  let body: unknown
+  try {
+    body = JSON.parse(json)
+  } catch {
+    throw new Error('invalid JSON from release API')
+  }
+  const releases: Release[] = channel === 'stable' ? [body as Release] : Array.isArray(body) ? body : []
+  let best: UpdateInfo | undefined
+  for (const release of releases) {
+    if (!release || release.draft || typeof release.tag_name !== 'string') continue
+    const parsed = parseSemver(release.tag_name)
+    if (!parsed || (channel === 'stable' && (release.prerelease || parsed.prerelease.length))) continue
+    const latest = versionString(parsed)
+    if (best && !isNewer(latest, best.latest)) continue
+    const asset = Array.isArray(release.assets) ? release.assets.find(a => a?.name === PLATFORM.asset) : undefined
+    const digest = asset?.digest
+    if (digest != null && (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(digest))) {
+      throw new Error('invalid release asset digest')
+    }
+    best = { current, latest, checkedAt: Date.now(), digest: digest?.slice(7), newer: isNewer(latest, current) }
+  }
+  if (!best) throw new Error(`release API returned no valid ${channel} version`)
+  const temp = `${file}.${process.pid}-${randomUUID()}`
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(temp, JSON.stringify(best), { flag: 'wx', mode: 0o600 })
+    renameSync(temp, file)
+  } catch (err) {
+    options.warn?.(`could not save update check: ${(err as Error).message}`)
+    if (existsSync(temp)) rmSync(temp, { force: true })
+  }
+  return best
 }

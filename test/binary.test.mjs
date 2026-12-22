@@ -51,6 +51,16 @@ before(async () => {
   writeFileSync(tamperedTarball, 'this is not a tarball at all')
 
   server = createServer((req, res) => {
+    if (req.url.startsWith('/v3.5.7/')) {
+      res.writeHead(302, { location: 'http://[' })
+      res.end()
+      return
+    }
+    if (req.url.startsWith('/v3.5.8/')) {
+      res.writeHead(302, { location: '/v3.5.8/redirect' })
+      res.write('unending redirect body')
+      return
+    }
     const versionMatch = /^\/v([^/]+)\//.exec(req.url)
     if (versionMatch && !servedVersions.has(versionMatch[1])) {
       res.statusCode = 404
@@ -64,7 +74,7 @@ before(async () => {
         return
       }
       res.setHeader('content-type', 'text/plain')
-      res.end(goodHash + '  donsetch-linux-x64.tar.gz\n')
+      res.end(goodHash + '  ' + platform.asset + '\n')
       return
     }
     if (req.url.endsWith('.tar.gz')) {
@@ -98,7 +108,7 @@ after(async () => {
 
 test('downloadBinary: happy path verifies, extracts, chmods, caches', async () => {
   const { downloadBinary, installedVersions, PLATFORM } = binaryApi
-  const path = await downloadBinary('3.5.2', { timeoutMs: 15000 })
+  const path = await downloadBinary('v3.5.2', { timeoutMs: 15000 })
   assert.equal(path, join(cacheRoot, 'bin', '3.5.2', PLATFORM.key === 'win32-x64' ? 'donsetch.exe' : 'donsetch'))
   assert.ok(existsSync(path))
   if (process.platform !== 'win32') {
@@ -141,7 +151,7 @@ test('downloadBinary: non-semver version is refused before any network work', as
 
 test('downloadBinary: missing release gets the actionable platform list', async () => {
   const { downloadBinary, binaryAt } = binaryApi
-  await assert.rejects(() => downloadBinary('9.9.9', { timeoutMs: 15000 }), /does not ship a .* binary/)
+  await assert.rejects(() => downloadBinary('9.9.9', { timeoutMs: 15000 }), /HTTP 404/)
   assert.equal(existsSync(binaryAt('9.9.9')), false)
 })
 
@@ -153,6 +163,7 @@ test('concurrent downloads: one install, no torn cache', async () => {
     downloadBinary('3.5.3', { timeoutMs: 15000 }),
   ])
   assert.equal(a, b)
+  assert.equal(tarballHits, 1)
   assert.ok(existsSync(a))
   assert.equal(installedVersions().length, 2) // 3.5.2 + 3.5.3
 })
@@ -168,6 +179,7 @@ test('resolveBinary: DONSETCH_BIN override wins over cache', async () => {
   const { resolveBinary } = binaryApi
   const sentinel = join(artifact, 'sentinel-bin')
   writeFileSync(sentinel, '#!/bin/sh\n')
+  chmodSync(sentinel, 0o755)
   process.env.DONSETCH_BIN = sentinel
   try {
     const resolved = await resolveBinary('3.5.2', false, { timeoutMs: 15000 })
@@ -194,7 +206,7 @@ test('resolveBinary: falls back to verified cached release when offline and fall
   assert.equal(fallback.source, 'release')
   assert.equal(fallback.version, '3.5.4')
   // Strict callers (allowPathFallback=false) still see the download error.
-  await assert.rejects(() => resolveBinary('9.9.9', false, { timeoutMs: 5000 }), /does not ship/)
+  await assert.rejects(() => resolveBinary('9.9.9', false, { timeoutMs: 5000 }), /HTTP 404/)
 })
 
 test('resolveBinary: DONSETCH_BIN rejects directories and resolves bare names on PATH', async () => {
@@ -256,4 +268,39 @@ test('downloadBinary: stalled tarball body times out instead of hanging forever'
     serveMode = 'good'
     servedVersions.delete('3.5.6')
   }
+})
+
+
+test('an invalid redirect and an endless redirect body fail promptly and unlock the cache', { timeout: 4000 }, async () => {
+  await assert.rejects(binaryApi.downloadBinary('3.5.7'), /invalid release URL/)
+  await assert.rejects(binaryApi.downloadBinary('3.5.8'), /too many release redirects/)
+  assert.ok(!existsSync(join(cacheRoot, '.install.lock')))
+})
+
+test('metadata and sidecar disagreement stops before the archive download', async () => {
+  const before = tarballHits
+  servedVersions.add('3.5.9')
+  await assert.rejects(binaryApi.downloadBinary('3.5.9', { digest: '0'.repeat(64) }), /SHA256 mismatch/)
+  assert.equal(tarballHits, before)
+  assert.ok(!existsSync(binaryApi.binaryAt('3.5.9')))
+})
+
+test('stable and preview caches do not cross channels', async () => {
+  servedVersions.add('3.6.0-rc.1')
+  await binaryApi.downloadBinary('v3.6.0-rc.1')
+  const stable = await binaryApi.resolveBinary('v3.5.5', false, { channel: 'stable' })
+  const preview = await binaryApi.resolveBinary('3.5.5', false, { channel: 'latest' })
+  assert.equal(stable.version, '3.5.5')
+  assert.equal(preview.version, '3.6.0-rc.1')
+})
+
+test('the extractor refuses unexpected payloads and duplicate entries before installation', async () => {
+  const { extract } = await import('../dist/archive.js')
+  const archive = join(artifact, 'unwanted.tar.gz')
+  writeFileSync(join(artifact, 'unwanted'), 'data')
+  writeFileSync(join(artifact, 'donsetch'), 'data')
+  execFileSync('tar', ['-czf', archive, '-C', artifact, 'unwanted'])
+  await assert.rejects(extract(archive, join(artifact, 'unexpected')), /unexpected file/)
+  execFileSync('tar', ['-czf', archive, '-C', artifact, 'donsetch', 'donsetch'])
+  await assert.rejects(extract(archive, join(artifact, 'duplicate')), /EEXIST|unexpected file/)
 })

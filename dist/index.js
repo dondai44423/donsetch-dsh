@@ -1,39 +1,17 @@
 /**
- * @dsh-external/donsetch : first-class DonSeTch web access for
- * DeepSeek Harness.
- *
- * The plugin spawns ONE supervised `donsetch mcp` daemon, registers
- * every tool the daemon lists (tool parity with the standard
- * donsetch MCP server is guaranteed by construction), and proxies
- * calls with the same JSON-RPC discipline as the pi extension: real
- * cancellation, per-call timeouts, clean restart on daemon loss.
- *
- * Native-feel pieces:
- * - tools are registered in-process on ctx.tools with clean names
- *   (donsetch_web_fetch, not mcp__donsetch__web_fetch) and flow
- *   through dsh's full permission/timeout/cancellation pipeline;
- * - each tool carries call/result cards for the Web workbench;
- * - the donsetch config file (the one `donsetch keys add` writes) is
- *   watched, so CLI changes from any terminal reach the live daemon;
- * - a donsetch_status tool reports version, daemon state, and the
- *   doctor output so the agent can self-diagnose;
- * - the binary auto-updates from GitHub Releases on the configured
- *   channel, SHA256-verified, swapped only between in-flight calls;
- * - the harness's native web_search tool is routed through a donsetch
- *   search provider (the bundle patch selects it), so ordinary
- *   web_search calls work with no DeepSeek API key.
- *
- * Zero runtime imports from the host train: the plugin talks to the
- * harness exclusively through the ctx handed to apply().
+ * Cordis bundle for DeepSeek Harness. The native web_search provider and
+ * dynamically registered tools share one serving daemon. Only the plugin
+ * controls replacement, and no host packages are imported at runtime.
  */
-import { spawnSync } from 'node:child_process';
-import { existsSync, statSync, unwatchFile, watchFile } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, unwatchFile, watchFile } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { cacheDir, checkForUpdate, downloadBinary, installedVersions, resolveBinary } from './binary.js';
-import { McpClient } from './mcp.js';
+import { isAbsolute, join, resolve } from 'node:path';
+import { acceptUpdate, cacheDir, resolveBinary } from './binary.js';
+import { daemonEnv, McpClient } from './mcp.js';
 import { callKind, callTitle, firstLine, isValidPrefix, publicToolName, specToJsonSchema, toDshSpec, truncate } from './schemas.js';
-import { PINNED_DONSETCH_VERSION, PLUGIN_VERSION } from './version.js';
+import { startUpdates } from './updates.js';
+import { canonicalVersion, compareSemver, parseSemver, PINNED_DONSETCH_VERSION, PLUGIN_VERSION } from './version.js';
 export const name = 'donsetch';
 export const inject = ['tools'];
 /** Time to add on top of a call's own budget before the client gives up. */
@@ -44,18 +22,7 @@ function positiveNumber(value) {
     const n = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
     return Number.isFinite(n) && n > 0 ? n : null;
 }
-/**
- * Per-call timeout for one tools/call. The configured callTimeoutMs is a
- * single bound for every tool, but the binary's own budgets are larger
- * than it: web_crawl accepts deadline_s up to 600 and web_fetch,
- * web_search, and web_screenshot accept deadline_ms up to 600000, so a
- * legal call was being killed by the
- * client while the server was still inside its documented deadline (the
- * crawl default of 120s already sat inside the 180s default, racing
- * it). Derive the timeout from the call's own budget plus slack, capped
- * at the largest budget the schemas allow so a hostile argument cannot
- * hold a slot forever.
- */
+/** Allow the daemon's own deadline plus response time, bounded by its largest supported budget. */
 export function callTimeoutFor(name, args, baseMs) {
     const a = (args ?? {});
     let budgetMs = null;
@@ -139,12 +106,18 @@ export function stringifiedArrayUrlError(pub, form, args) {
     return `${pub}: url looks like a stringified array (${shown} is one string, not a list); ${shape}`;
 }
 function resolveConfig(raw) {
-    const prefix = raw.toolPrefix ?? process.env.DONSETCH_DSH_PREFIX ?? 'donsetch';
+    const prefix = process.env.DONSETCH_DSH_PREFIX ?? raw.toolPrefix ?? 'donsetch';
     if (!isValidPrefix(prefix)) {
-        throw new Error(`donsetch plugin: toolPrefix ${JSON.stringify(prefix)} must match [A-Za-z0-9_]{1,16}`);
+        throw new Error(`donsetch plugin: toolPrefix ${JSON.stringify(prefix)} must match [A-Za-z0-9_-]{1,16}`);
     }
-    const channel = process.env.DONSETCH_DSH_CHANNEL === 'latest' || raw.channel === 'latest' ? 'latest' : 'stable';
-    const autoUpdate = process.env.DONSETCH_DSH_AUTOUPDATE === 'off' ? false : (raw.autoUpdate ?? true);
+    const channel = process.env.DONSETCH_DSH_CHANNEL ?? raw.channel ?? 'stable';
+    if (channel !== 'latest' && channel !== 'stable')
+        throw new Error('channel must be stable or latest');
+    for (const key of ['autoUpdate', 'fallbackToPath']) {
+        if (raw[key] !== undefined && typeof raw[key] !== 'boolean')
+            throw new Error(`${key} must be a boolean`);
+    }
+    const autoUpdate = !process.env.DONSETCH_BIN?.trim() && process.env.DONSETCH_DSH_AUTOUPDATE !== 'off' && (raw.autoUpdate ?? true);
     return {
         toolPrefix: prefix,
         channel,
@@ -153,67 +126,50 @@ function resolveConfig(raw) {
         callTimeoutMs: clampInt(raw.callTimeoutMs, 5000, 900_000, 180_000),
         bootTimeoutMs: clampInt(raw.bootTimeoutMs, 5000, 120_000, 20_000),
         fallbackToPath: raw.fallbackToPath ?? true,
-        pinnedVersion: raw.pinnedVersion ?? PINNED_DONSETCH_VERSION,
+        pinnedVersion: canonicalVersion(raw.pinnedVersion ?? PINNED_DONSETCH_VERSION),
     };
 }
 function clampInt(value, min, max, fallback) {
     const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : fallback;
     return Math.min(max, Math.max(min, n));
 }
-/** Resolve the config file the real donsetch CLI reads, per OS. */
+/** Match the CLI's platform directories and explicit environment overrides. */
+function stateRoot(kind) {
+    const override = process.env.DONSETCH_DSH_HOME?.trim();
+    const home = override || homedir();
+    const config = kind === 'config';
+    if (process.platform === 'win32') {
+        const appData = config ? process.env.APPDATA : process.env.LOCALAPPDATA;
+        return (!override && appData) || join(home, 'AppData', config ? 'Roaming' : 'Local');
+    }
+    if (process.platform === 'darwin')
+        return join(home, 'Library', config ? 'Application Support' : 'Caches');
+    const xdg = config ? process.env.XDG_CONFIG_HOME : process.env.XDG_CACHE_HOME;
+    return !override && xdg && isAbsolute(xdg) ? xdg : join(home, '.' + kind);
+}
 export function donsetchConfigPath() {
-    const override = process.env.DONSETCH_DSH_HOME?.trim();
-    const home = donsetchHome();
-    if (process.platform === 'win32') {
-        const base = override
-            ? join(home, 'AppData', 'Roaming')
-            : process.env.APPDATA?.trim() || join(home, 'AppData', 'Roaming');
-        return join(base, 'donsetch', 'config.json');
-    }
-    if (process.platform === 'darwin') {
-        return join(home, 'Library', 'Application Support', 'donsetch', 'config.json');
-    }
-    return join(home, '.config', 'donsetch', 'config.json');
+    return process.env.DONSETCH_CONFIG
+        ? resolve(process.env.DONSETCH_CONFIG)
+        : join(stateRoot('config'), 'donsetch', 'donsetch.toml');
 }
-/**
- * The file the real CLI writes provider keys into (`donsetch keys
- * add` -> cache_dir/byok-keys.json). This is the state Dondai
- * expects to carry over: watch it, and surface its path in status.
- */
 export function donsetchKeysPath() {
-    const override = process.env.DONSETCH_DSH_HOME?.trim();
-    const home = donsetchHome();
-    if (process.platform === 'win32') {
-        const base = override
-            ? join(home, 'AppData', 'Local')
-            : process.env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
-        return join(base, 'donsetch', 'byok-keys.json');
-    }
-    if (process.platform === 'darwin') {
-        return join(home, 'Library', 'Caches', 'donsetch', 'byok-keys.json');
-    }
-    return join(home, '.cache', 'donsetch', 'byok-keys.json');
-}
-function donsetchHome() {
-    const override = process.env.DONSETCH_DSH_HOME?.trim();
-    if (override)
-        return override;
-    const forceHome = process.env.HOME?.trim();
-    if (process.platform === 'win32') {
-        return forceHome || process.env.USERPROFILE?.trim() || homedir();
-    }
-    return forceHome || homedir();
+    const root = process.env.DONSETCH_CACHE_DIR || process.env.DONSETCH_PATHS__CACHE_DIR;
+    return join(root ? resolve(root) : join(stateRoot('cache'), 'donsetch'), 'byok-keys.json');
 }
 /**
  * Render the canonical tool result (the raw MCP result object) into
- * model-facing content blocks. Text blocks pass through; exotic block
- * types are stringified so no content is ever silently dropped.
+ * model-facing content blocks. Keep image bytes in the canonical result,
+ * never as pages of base64 text in the model's context.
  */
 function renderContent(value) {
     const result = (value ?? {});
     const blocks = Array.isArray(result.content)
         ? result.content.map((block) => {
             const b = (block ?? {});
+            if (b.type === 'image') {
+                const path = result.structuredContent?.path;
+                return { type: 'text', text: typeof path === 'string' ? `Image saved to ${path}` : '[image in tool result]' };
+            }
             if (typeof b.text === 'string')
                 return { type: 'text', text: b.text };
             try {
@@ -252,6 +208,8 @@ function webSearchResultFrom(result) {
     const sources = [];
     const seen = new Set();
     const take = (row) => {
+        if (!row || typeof row !== 'object')
+            return;
         const url = typeof row.url === 'string' && row.url.length > 0 ? row.url : undefined;
         if (url === undefined || seen.has(url))
             return;
@@ -305,27 +263,28 @@ export function apply(ctx, rawConfig = {}) {
     let bootError = null;
     let status = 'starting';
     let bootLock = null;
-    let generation = 0;
-    let pendingUpdateVersion = null;
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    const configPath = donsetchConfigPath();
+    const configEnabled = !/^(1|yes|on|true)$/i.test(process.env.DONSETCH_NO_CONFIG_FILE?.trim() ?? '');
+    const cleanup = [];
+    let updateStatus = () => [process.env.DONSETCH_BIN?.trim() ? 'auto-update: off (DONSETCH_BIN)' : 'auto-update: off'];
     let activeCalls = 0;
-    let statusRegistrations = [];
+    let onIdle;
     let disposed = false;
+    let reloadError = null;
     function makeSearchProvider() {
         return {
             id: 'donsetch',
             // Cheap local check; the daemon boots on demand inside search().
             available: () => !disposed,
             search: async (request, signal) => {
-                const healthy = await ensureDaemon(signal);
-                if (!healthy) {
-                    throw webSearchError(`donsetch is unavailable (${bootError ?? 'not running'}); check ${config.toolPrefix}_status for diagnostics`);
-                }
                 const args = { query: request.query };
                 if (request.maxResults !== undefined)
                     args.max_results = request.maxResults;
                 let result;
                 try {
-                    result = await booted.client.callTool('web_search', args, signal, callTimeoutFor('web_search', args, config.callTimeoutMs));
+                    result = await callDaemon('web_search', args, signal);
                 }
                 catch (err) {
                     const message = err instanceof Error ? err.message : String(err);
@@ -347,10 +306,10 @@ export function apply(ctx, rawConfig = {}) {
     // required. Zero runtime imports from the host train: the seam arrives
     // through ctx, exactly like the tools registry.
     const registerWebProvider = (web) => {
-        if (web === undefined || typeof web.registerSearchProvider !== 'function')
+        if (disposed || web === undefined || typeof web.registerSearchProvider !== 'function')
             return;
         try {
-            web.registerSearchProvider(makeSearchProvider());
+            cleanup.push(web.registerSearchProvider(makeSearchProvider()));
             log('native web_search routes through the donsetch provider');
         }
         catch (err) {
@@ -372,36 +331,38 @@ export function apply(ctx, rawConfig = {}) {
     else {
         log('no ctx.web seam in this profile; the native web_search tool is not rerouted');
     }
-    function runDoctor(binPath) {
-        const cmd = binPath ?? 'donsetch';
-        try {
-            const result = spawnSync(cmd, ['doctor'], { encoding: 'utf8', timeout: 30_000 });
-            const out = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
-            return out || '(doctor produced no output)';
-        }
-        catch {
-            return '(donsetch binary not callable yet)';
-        }
+    function runDoctor(binPath, cancel) {
+        // Never run an unrelated executable from PATH if provisioning failed.
+        const stop = cancel ? AbortSignal.any([signal, cancel]) : signal;
+        return new Promise((resolve, reject) => {
+            execFile(binPath, ['doctor'], {
+                encoding: 'utf8', windowsHide: true, timeout: 30_000, maxBuffer: 256 * 1024,
+                signal: stop, killSignal: 'SIGKILL', env: daemonEnv(),
+            }, (err, out, stderr) => {
+                if (stop.aborted)
+                    return reject(new Error('donsetch diagnostics cancelled'));
+                const result = (out + stderr).trim();
+                if (err)
+                    return resolve(`doctor failed (${err.signal ?? err.code ?? 'unknown'}): ${result}`);
+                resolve(result || '(doctor produced no output)');
+            });
+        });
     }
     function registerStatusTools() {
-        for (const dispose of statusRegistrations.splice(0)) {
-            try {
-                dispose();
-            }
-            catch {
-                // Disposer already ran; ignore.
-            }
-        }
         const def = {
             name: publicToolName(config.toolPrefix, 'status') ?? `${config.toolPrefix}_status`,
-            description: 'DonSeTch status and self-diagnostics: binary version, daemon state, registered tools, registration failures, provider keys file, config file path, and the output of `donsetch doctor`. Read this when a donsetch_* tool fails or is missing.',
+            description: 'DonSeTch status and self-diagnostics: binary version, daemon state, update checks and errors, registered tools, registration failures, provider keys file, config file path, and the output of `donsetch doctor`. Read this when a donsetch_* tool fails or is missing.',
             // register() does not compile parameters: it copies them onto the
             // model request verbatim, so this must already be a JSON Schema
             // document (a bare `{}` is not one either).
             parameters: { type: 'object', properties: {} },
             output: { schema: {}, render: (_args, value) => renderContent(value) },
-            execute: async () => {
+            execute: async (_args, exec) => {
                 const lines = [];
+                if (booted && !booted.client.healthy && !bootLock) {
+                    status = 'failed';
+                    bootError = booted.client.lastError ?? 'daemon stopped';
+                }
                 lines.push(`DonSeTch plugin status: ${status}`);
                 if (status === 'ready') {
                     lines.push('state: daemon running and healthy');
@@ -409,7 +370,7 @@ export function apply(ctx, rawConfig = {}) {
                 else if (status === 'degraded') {
                     lines.push(booted?.bin.version === 'env'
                         ? 'state: daemon running via DONSETCH_BIN override (degraded)'
-                        : 'state: daemon running via PATH fallback (degraded)');
+                        : `state: daemon running via ${booted?.bin.source === 'path' ? 'PATH' : 'cached'} fallback (degraded): ${booted?.bin.fallback}`);
                 }
                 else if (status === 'failed') {
                     lines.push(`state: ${bootError ?? 'unknown failure'}`);
@@ -417,7 +378,9 @@ export function apply(ctx, rawConfig = {}) {
                 else {
                     lines.push('state: daemon starting in background; re-check shortly');
                 }
-                lines.push(`config file: ${donsetchConfigPath()}${existsSync(donsetchConfigPath()) ? '' : ' (not written yet)'}`);
+                if (reloadError)
+                    lines.push(`last reload error: ${reloadError}`);
+                lines.push(configEnabled ? `config file: ${configPath}${existsSync(configPath) ? '' : ' (not written yet)'}` : 'config file: disabled');
                 const keysPath = donsetchKeysPath();
                 lines.push(`provider keys: ${keysPath}${existsSync(keysPath) ? '' : ' (missing: `donsetch keys add` has not been run for this home)'}`);
                 lines.push(`registered tools (${registeredNames.size}): ${[...registeredNames].sort().join(', ') || '(none)'}`);
@@ -428,12 +391,16 @@ export function apply(ctx, rawConfig = {}) {
                 }
                 lines.push(`binary cache: ${cacheDir()}`);
                 lines.push(`pinned release: v${config.pinnedVersion}`);
+                lines.push(...updateStatus());
                 if (booted) {
                     lines.push(`binary: ${booted.bin.path} (source: ${booted.bin.source})`);
                     lines.push(`donsetch version: ${booted.client.serverVersion ?? 'unknown'}`);
                 }
                 lines.push('---');
-                lines.push(...runDoctor(booted?.bin.path ?? null).split('\n'));
+                if (booted)
+                    lines.push(await runDoctor(booted.bin.path, exec?.signal));
+                else
+                    lines.push('doctor unavailable until a daemon has started');
                 return { content: [{ type: 'text', text: lines.join('\n') + '\n' }] };
             },
             presentCall: () => ({ card: 'generic', title: `${config.toolPrefix}_status` }),
@@ -451,7 +418,7 @@ export function apply(ctx, rawConfig = {}) {
             warn(`could not register status tool: ${err instanceof Error ? err.message : String(err)}`);
             return;
         }
-        statusRegistrations.push(dispose);
+        cleanup.push(dispose);
     }
     function registerTool(rawName, description, inputSchema) {
         const pub = publicToolName(config.toolPrefix, rawName);
@@ -461,7 +428,7 @@ export function apply(ctx, rawConfig = {}) {
             warn(reason);
             return false;
         }
-        if (registeredNames.has(pub)) {
+        if (registeredNames.has(pub) || pub === `${config.toolPrefix}_status`) {
             const reason = `skipping duplicate tool name ${pub}`;
             registrationFailures.push(reason);
             warn(reason);
@@ -472,6 +439,8 @@ export function apply(ctx, rawConfig = {}) {
         // Handing register() the bare property map is silently accepted here
         // and rejected by the provider with 11129, killing every request.
         const parameters = specToJsonSchema(toDshSpec(inputSchema));
+        if (inputSchema?.additionalProperties === false)
+            parameters.additionalProperties = false;
         const urlForm = urlFieldForm(parameters);
         const def = {
             name: pub,
@@ -485,25 +454,10 @@ export function apply(ctx, rawConfig = {}) {
                 const badUrl = stringifiedArrayUrlError(pub, urlForm, args);
                 if (badUrl !== null)
                     throw new Error(badUrl);
-                const healthy = await ensureDaemon(exec.signal);
-                if (!healthy) {
-                    const hint = bootError ?? 'not running';
-                    throw new Error(`donsetch is unavailable (${hint}); check ${config.toolPrefix}_status for diagnostics`);
-                }
-                activeCalls++;
-                try {
-                    const result = await booted.client.callTool(rawName, args, exec?.signal, callTimeoutFor(rawName, args, config.callTimeoutMs));
-                    if (result?.isError === true) {
-                        const text = joinBlocks(result);
-                        throw new Error(text || `donsetch ${rawName} failed`);
-                    }
-                    return result ?? { content: [{ type: 'text', text: 'No output' }] };
-                }
-                finally {
-                    activeCalls--;
-                    refreshWatchBaseline();
-                    void maybeSwapUpdate();
-                }
+                const result = await callDaemon(rawName, args, exec?.signal);
+                if (result?.isError === true)
+                    throw new Error(joinBlocks(result) || `donsetch ${rawName} failed`);
+                return result;
             },
             presentCall: (args) => ({ card: 'generic', kind: callKind(pub), title: callTitle(pub, args), rawInput: args }),
             presentResult: (_args, value) => ({
@@ -537,284 +491,229 @@ export function apply(ctx, rawConfig = {}) {
         const line = text ? firstLine(text, 80) : '';
         return line ? `${pub} \u00B7 ${line}` : pub;
     }
-    async function boot() {
-        const myGen = ++generation;
-        status = 'starting';
-        const bin = await resolveBinary(config.pinnedVersion, config.fallbackToPath);
+    function clearTools() {
+        for (const dispose of disposers.splice(0))
+            dispose();
+        registeredNames.clear();
+        registrationFailures.length = 0;
+    }
+    function publishTools(client) {
+        clearTools();
+        for (const tool of client.tools)
+            registerTool(tool.name, tool.description, tool.inputSchema);
+    }
+    // Queue restarts, including the initial boot. Calls continue on the existing
+    // healthy client throughout the download and handshake. The idle test and
+    // the switch are synchronous so neither native nor registered calls get cut off.
+    async function replaceDaemon(update) {
+        signal.throwIfAborted();
+        const old = booted;
+        if (update && old?.bin.source === 'release' && compareSemver(update.version, old.bin.version) <= 0)
+            return;
+        if (!old?.client.healthy)
+            status = 'starting';
+        const bin = update ?? await resolveBinary(config.pinnedVersion, config.fallbackToPath, {
+            signal, channel: config.channel, onProgress: log,
+        });
+        signal.throwIfAborted();
         const fresh = new McpClient({
             cmd: [bin.path, 'mcp'],
             callTimeoutMs: config.callTimeoutMs,
             bootTimeoutMs: config.bootTimeoutMs,
         });
+        const abort = () => {
+            fresh.kill();
+            onIdle?.();
+        };
+        signal.addEventListener('abort', abort, { once: true });
         try {
             await fresh.start();
+            if (bin.source === 'release' && (!fresh.serverVersion || compareSemver(fresh.serverVersion, bin.version) !== 0)) {
+                throw new Error(`expected donsetch v${bin.version}, got ${fresh.serverVersion ?? 'no version'}`);
+            }
+            if (update) {
+                const required = ['web_fetch', 'web_search', 'web_crawl'];
+                if (old?.client.tools.some(t => t.name === 'web_screenshot'))
+                    required.push('web_screenshot');
+                for (const name of required) {
+                    if (!fresh.tools.some(t => t.name === name))
+                        throw new Error(`new daemon is missing ${name}`);
+                }
+            }
+            while (activeCalls && !disposed)
+                await new Promise((resolve) => { onIdle = resolve; });
+            signal.throwIfAborted();
+            if (!fresh.healthy)
+                throw new Error('new donsetch daemon exited before activation');
+            try {
+                publishTools(fresh);
+                if (!registeredNames.size || (update && registrationFailures.length))
+                    throw new Error('daemon tool registration failed');
+                if (update)
+                    acceptUpdate(bin.version);
+            }
+            catch (err) {
+                if (old)
+                    publishTools(old.client);
+                else
+                    clearTools();
+                throw err;
+            }
+            booted = { bin, client: fresh };
+            bootError = null;
+            status = bin.source === 'path' || bin.fallback ? 'degraded' : 'ready';
         }
         catch (err) {
-            // Never leak children from a failed boot path.
-            await fresh.dispose(500).catch(() => undefined);
+            await fresh.dispose(500);
             throw err;
         }
-        if (disposed) {
-            // Unload overtook an in-flight boot; kill the fresh child.
-            await fresh.dispose(500).catch(() => undefined);
-            return;
+        finally {
+            signal.removeEventListener('abort', abort);
         }
-        if (myGen !== generation) {
-            // A config restart overtook this boot; discard it.
-            await fresh.dispose(500).catch(() => undefined);
-            return;
-        }
-        booted = { bin, client: fresh };
-        status = bin.source === 'path' ? 'degraded' : 'ready';
-        bootError = null;
-        // Dispose prior tool registrations synchronously before re-registering
-        // so config restarts, crash recovery, and binary swaps refresh schemas
-        // without accumulating duplicate-tool entries in registrationFailures.
-        for (const dispose of disposers.splice(0)) {
-            try {
-                dispose();
-            }
-            catch {
-                // Disposer already ran; ignore.
-            }
-        }
-        registeredNames.clear();
-        registrationFailures.length = 0;
-        for (const tool of fresh.tools) {
-            registerTool(tool.name, tool.description, tool.inputSchema);
-        }
-        registerStatusTools();
-        // The daemon may rewrite byok-keys.json during startup (key
-        // rotation/retirement bookkeeping): consume that write.
-        refreshWatchBaseline();
-        log(`ready: donsetch v${fresh.serverVersion ?? '?'} via ${bin.source} (${bin.path}), ${registeredNames.size} tools as ${config.toolPrefix}_*`);
+        log(`ready: donsetch v${fresh.serverVersion ?? '?'} via ${bin.source}, ${registeredNames.size} tools as ${config.toolPrefix}_*`);
+        await old?.client.dispose(1500);
     }
-    async function ensureDaemon(signal) {
-        if (disposed)
-            return false;
-        if (booted !== null && booted.client.healthy)
-            return true;
-        if (bootLock === null) {
-            bootLock = (async () => {
+    function queueBoot(update) {
+        const previous = bootLock;
+        const start = () => replaceDaemon(update);
+        const job = (previous ? previous.then(start, start) : start()).catch((err) => {
+            if (!disposed && !booted?.client.healthy) {
+                bootError = err instanceof Error ? err.message : String(err);
+                status = 'failed';
+                warn(`daemon failed: ${bootError}`);
+            }
+            throw err;
+        }).finally(() => {
+            if (bootLock === job)
+                bootLock = null;
+        });
+        bootLock = job;
+        return job;
+    }
+    async function ensureDaemon(cancel) {
+        signal.throwIfAborted();
+        if (!booted?.client.healthy) {
+            const startup = bootLock ?? queueBoot();
+            if (!cancel)
+                await startup;
+            else {
+                // One caller leaving must not abort a shared boot needed by others.
+                let abort;
+                const cancelled = new Promise((_, reject) => {
+                    abort = () => reject(new Error('donsetch call cancelled'));
+                    if (cancel.aborted)
+                        abort();
+                    else
+                        cancel.addEventListener('abort', abort, { once: true });
+                });
                 try {
-                    await boot();
-                }
-                catch (err) {
-                    bootError = err instanceof Error ? err.message : String(err);
-                    status = 'failed';
-                    registerStatusTools();
+                    await Promise.race([startup, cancelled]);
                 }
                 finally {
-                    bootLock = null;
+                    cancel.removeEventListener('abort', abort);
                 }
-            })();
+            }
         }
-        await bootLock;
-        if (signal?.aborted)
-            return false;
-        return booted !== null && booted.client.healthy;
+        signal.throwIfAborted();
+        if (!booted?.client.healthy)
+            throw new Error(bootError ?? 'daemon unavailable');
+        return booted;
     }
-    function restartDaemon() {
-        const old = booted;
-        booted = null;
-        status = 'starting';
-        if (old !== null) {
-            old.client.kill();
+    async function callDaemon(name, args, cancel) {
+        if (cancel?.aborted || disposed)
+            throw new Error('donsetch call cancelled');
+        // Reserve the slot synchronously with selecting the client. Never wait for
+        // a restart while holding a slot needed to complete that restart.
+        if (!booted?.client.healthy) {
+            try {
+                await ensureDaemon(cancel);
+            }
+            catch (err) {
+                if (cancel?.aborted)
+                    throw err;
+                throw new Error(`donsetch is unavailable (${err.message}); check ${config.toolPrefix}_status for diagnostics`);
+            }
         }
-    }
-    /**
-     * Install a downloaded update: restart the daemon only when no tool
-     * call is in flight; otherwise defer until the counter drains.
-     */
-    async function maybeSwapUpdate() {
-        if (disposed)
-            return;
-        if (pendingUpdateVersion === null)
-            return;
-        if (activeCalls > 0)
-            return;
-        const version = pendingUpdateVersion;
-        pendingUpdateVersion = null;
-        if (booted?.bin.version === version)
-            return;
-        // Ensure the release is materialized and verified in the cache.
-        if (await downloadBinaryIfMissing(version)) {
-            restartDaemon();
-            void ensureDaemon();
-            log(`swapped to donsetch v${version}`);
-        }
-    }
-    async function downloadBinaryIfMissing(version) {
-        if (installedVersions().some((v) => versionString(v) === version)) {
-            return true;
-        }
+        if (disposed || !booted)
+            throw new Error('donsetch is unavailable');
+        activeCalls++;
         try {
-            await downloadBinary(version, { timeoutMs: 300_000 });
-            return true;
+            return await booted.client.callTool(name, args, cancel, callTimeoutFor(name, args, config.callTimeoutMs));
+        }
+        finally {
+            if (--activeCalls === 0) {
+                onIdle?.();
+                onIdle = undefined;
+            }
+        }
+    }
+    // DonSeTch reloads provider keys itself before search. Watch the TOML
+    // file, including replacements and deletion, without ever reading keys.
+    function watchConfig() {
+        let timer;
+        const changed = (current, previous) => {
+            if (disposed || (current.mtimeMs === previous.mtimeMs && current.ino === previous.ino && current.size === previous.size))
+                return;
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                if (disposed)
+                    return;
+                void queueBoot().then(() => {
+                    reloadError = null;
+                }, (err) => {
+                    if (disposed)
+                        return;
+                    reloadError = err.message;
+                    warn(`could not reload config: ${reloadError}`);
+                });
+            }, 800);
+            timer.unref();
+        };
+        try {
+            watchFile(configPath, { persistent: false, interval: 1200 }, changed);
+            cleanup.push(() => {
+                clearTimeout(timer);
+                unwatchFile(configPath, changed);
+            });
         }
         catch (err) {
-            warn(`update download for v${version} failed: ${err instanceof Error ? err.message : String(err)}`);
-            return false;
+            warn(`cannot watch ${configPath}: ${err.message}`);
         }
     }
-    function versionString(v) {
-        const pre = v.prerelease.length > 0 ? `-${v.prerelease.join('.')}` : '';
-        return `${v.major}.${v.minor}.${v.patch}${pre}`;
-    }
-    // ── Side effects, owned by the plugin fiber ──
-    const teardown = async () => {
+    async function teardown() {
         if (disposed)
             return;
         disposed = true;
-        generation++;
-        for (const dispose of disposers.splice(0)) {
-            try {
-                dispose();
-            }
-            catch {
-                // Already run.
-            }
-        }
-        for (const dispose of statusRegistrations.splice(0)) {
-            try {
-                dispose();
-            }
-            catch {
-                // Already run.
-            }
-        }
+        lifetime.abort();
+        clearTools();
+        for (const dispose of cleanup.splice(0))
+            dispose();
         const client = booted?.client;
         booted = null;
-        if (client)
-            await client.dispose(1500);
-        if (restartTimer !== null) {
-            clearTimeout(restartTimer);
-            restartTimer = null;
-            armedMtime = null;
-        }
-    };
+        await client?.dispose(1500);
+    }
     ctx.effect(() => {
         registerStatusTools();
-        void boot().catch((err) => {
-            bootError = err instanceof Error ? err.message : String(err);
-            status = 'failed';
-            registerStatusTools();
-        });
-        return () => {
-            void teardown();
-        };
-    }, 'donsetch-lifecycle');
-    const watchEntries = [
-        { path: donsetchConfigPath(), lastMtime: null },
-        { path: donsetchKeysPath(), lastMtime: null },
-    ];
-    let restartTimer = null;
-    let armedMtime = null;
-    const recordMtime = (path) => {
-        try {
-            return statSync(path).mtimeMs;
-        }
-        catch {
-            return null;
-        }
-    };
-    const refreshWatchBaseline = () => {
-        for (const entry of watchEntries) {
-            entry.lastMtime = recordMtime(entry.path);
-        }
-        if (restartTimer !== null) {
-            clearTimeout(restartTimer);
-            restartTimer = null;
-            armedMtime = null;
-        }
-    };
-    for (const entry of watchEntries) {
-        entry.lastMtime = recordMtime(entry.path);
-    }
-    for (const entry of watchEntries) {
-        try {
-            watchFile(entry.path, { persistent: false, interval: 1200 }, () => {
-                const mtime = recordMtime(entry.path);
-                if (mtime === null) {
-                    // Missing at this event (including the attach probe):
-                    // nothing real to restart for.
-                    entry.lastMtime = null;
-                    return;
-                }
-                entry.lastMtime = mtime;
-                if (activeCalls > 0 || disposed)
-                    return;
-                if (restartTimer !== null)
-                    return;
-                armedMtime = mtime;
-                restartTimer = setTimeout(() => {
-                    restartTimer = null;
-                    const latest = recordMtime(entry.path);
-                    if (latest !== armedMtime) {
-                        // Written again during the debounce: drop this event; the
-                        // next change fires a fresh callback.
-                        armedMtime = null;
-                        return;
-                    }
-                    armedMtime = null;
-                    if (disposed)
-                        return;
-                    log(`donsetch state changed on disk (${entry.path}); restarting daemon`);
-                    restartDaemon();
-                    void ensureDaemon();
-                }, 800);
+        if (configEnabled)
+            watchConfig();
+        if (config.autoUpdate) {
+            updateStatus = startUpdates({
+                channel: config.channel, updateIntervalHours: config.updateIntervalHours, signal, warn,
+                current: async () => {
+                    const { bin, client } = await ensureDaemon();
+                    if (bin.source === 'release')
+                        return bin.version;
+                    return client.serverVersion && parseSemver(client.serverVersion) ? client.serverVersion : config.pinnedVersion;
+                },
+                activate: queueBoot,
             });
         }
-        catch {
-            warn(`could not watch ${entry.path}; CLI config changes will apply after the next dsh restart`);
+        else {
+            // queueBoot records and logs errors. A subsequent call can retry.
+            void ensureDaemon().catch(() => undefined);
         }
-    }
-    ctx.effect(() => {
-        return () => {
-            for (const entry of watchEntries) {
-                try {
-                    unwatchFile(entry.path);
-                }
-                catch {
-                    // Never watched.
-                }
-            }
-            if (restartTimer !== null) {
-                clearTimeout(restartTimer);
-                restartTimer = null;
-            }
-        };
-    }, 'donsetch-config-watch');
-    // Throttled, non-blocking update check once the daemon is up.
-    if (config.autoUpdate) {
-        ctx.effect(() => {
-            let cancelled = false;
-            void (async () => {
-                try {
-                    await ensureDaemon();
-                    if (cancelled || booted === null)
-                        return;
-                    const current = booted.bin.source === 'release' ? booted.bin.version : config.pinnedVersion;
-                    const info = await checkForUpdate(current, config.channel, config.updateIntervalHours);
-                    if (cancelled)
-                        return;
-                    if (info?.newer === true) {
-                        pendingUpdateVersion = info.latest;
-                        log(`newer donsetch v${info.latest} found (running v${current}); will swap between calls`);
-                        void maybeSwapUpdate();
-                    }
-                }
-                catch {
-                    // Updates are best-effort; tool service is unaffected.
-                }
-            })();
-            return () => {
-                cancelled = true;
-            };
-        }, 'donsetch-update-check');
-    }
+        return teardown;
+    }, 'donsetch-lifecycle');
     log(`plugin v${PLUGIN_VERSION} loaded; donsetch v${config.pinnedVersion}+ via the ${config.toolPrefix}_* tools`);
-    // Manual teardown seam for embedders and tests; the harness normally
-    // owns disposal through the lifecycle effect above.
-    return { dispose: () => teardown() };
+    return { dispose: teardown };
 }

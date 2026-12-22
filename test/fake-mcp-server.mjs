@@ -16,7 +16,12 @@
  *   FAKE_URL_ARGS_LOG  path appended with every web_fetch / web_crawl arguments object
  *   FAKE_CRASH_LOG   path written with any uncaught exception
  */
-import { appendFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, writeFileSync, existsSync } from 'node:fs'
+
+if (process.argv[2] === 'doctor') {
+  console.log('fake doctor ok')
+  process.exit(0)
+}
 
 process.on('uncaughtException', (err) => {
   try {
@@ -88,7 +93,7 @@ const parseLine = (line) => {
   }
   logLine('FAKE_ALL_LOG', msg.method)
   if (msg.method === 'notifications/cancelled') {
-    const id = msg.params?.id
+    const id = msg.params?.requestId
     if (typeof id === 'number') cancelledIds.add(id)
     logLine('FAKE_CANCEL_LOG', String(id ?? '?'))
     return // handled inline; the consumer does not need it
@@ -117,6 +122,15 @@ const nextMessage = () => {
 async function handleCall(msg) {
   const name = msg.params?.name ?? ''
   if (name === 'echo_tool') {
+    if (msg.params?.arguments?.text === 'fragment') {
+      const reply = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: '你好' }] } }) + '\n')
+      const boundary = reply.indexOf('你') + 1
+      process.stdout.write('null\n')
+      process.stdout.write(reply.subarray(0, boundary))
+      await sleep(50)
+      process.stdout.write(reply.subarray(boundary))
+      return
+    }
     await sleep(50)
     emit({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'echo:' + (msg.params?.arguments?.text ?? '') }] } })
   } else if (name === 'web_fetch' || name === 'web_crawl') {
@@ -127,6 +141,9 @@ async function handleCall(msg) {
     const args = msg.params?.arguments ?? {}
     logLine('FAKE_SEARCH_ARGS_LOG', JSON.stringify(args))
     const query = String(args.query ?? '')
+    if (query === 'wait' && process.env.FAKE_RELEASE) {
+      while (!existsSync(process.env.FAKE_RELEASE)) await sleep(10)
+    }
     if (query.startsWith('fail')) {
       emit({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'search failed: no engines answered' }], isError: true } })
     } else {

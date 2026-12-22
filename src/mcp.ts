@@ -12,10 +12,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { PLUGIN_VERSION } from './version.js'
 
 const PROTOCOL_VERSION = '2024-11-05'
-const SERVER_NAME = 'donsetch'
-
-/** Text lines on stderr matching these survive into the error log. */
-const FATAL_RE = /fatal|panic|crash|SIGSEGV|abort|OOM|out of memory/i
+// Match the daemon's stdin limit. Responses can also include screenshots.
+const MAX_REQUEST = 16 * 1024 * 1024
+const MAX_RESPONSE = 64 * 1024 * 1024
 
 export interface McpTool {
   name: string
@@ -45,6 +44,15 @@ export interface McpOptions {
   env?: NodeJS.ProcessEnv
 }
 
+/** The Rust CLI treats unrelated DONSETCH_* variables as config warnings. */
+export function daemonEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env }
+  for (const name of Object.keys(env)) {
+    if (name.startsWith('DONSETCH_DSH_') || name === 'DONSETCH_BIN') delete env[name]
+  }
+  return env
+}
+
 /**
  * The MCP client owns ONE child process at a time. start() spawns and
  * initializes; after an exit the client resets to the stopped state
@@ -62,104 +70,84 @@ export class McpClient {
   private pending = new Map<number, Pending>()
   private buffer = ''
   private stderrTail = ''
-  private stdinError: NodeJS.ErrnoException | null = null
-  private stopped: boolean
+  private starting: Promise<void> | null = null
 
   constructor(options: McpOptions) {
     this.opts = options
-    this.stopped = false
   }
 
   get running(): boolean {
-    return this.proc !== null && !this.proc.killed && this.proc.exitCode === null
+    return this.proc !== null && !this.proc.killed && this.proc.exitCode === null && this.proc.signalCode === null
   }
 
   get healthy(): boolean {
     return this.running && this.proc?.stdin !== null && this.proc?.stdin?.writable === true
   }
 
-  /**
-   * Values are stringified here so configuration can only hand us
-   * JSON-safe payloads; avoids JSON.stringify throwing mid-request.
-   */
+  /** Fail locally instead of leaving an over-limit frame without a matching reply. */
   private write(msg: unknown): void {
     if (!this.proc?.stdin?.writable) {
       throw new Error('donsetch MCP server is not running')
     }
-    this.proc.stdin.write(JSON.stringify(msg) + '\n')
+    const frame = JSON.stringify(msg)
+    if (Buffer.byteLength(frame) > MAX_REQUEST) throw new Error('donsetch MCP request exceeds 16 MiB')
+    this.proc.stdin.write(frame + '\n')
   }
 
   private makeRequest(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(new Error('donsetch call cancelled'))
       if (!this.healthy) {
         reject(new Error('donsetch MCP server is not running'))
         return
       }
       const id = this.nextId++
-      let settled = false
-      const finish = (fn: (v: unknown) => void, v: unknown) => {
-        if (settled) return
-        settled = true
+      const cancel = (reason: string, message: string): void => {
+        if (!this.pending.delete(id)) return
+        if (method === 'tools/call' && this.healthy) {
+          try {
+            this.write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason } })
+          } catch (err) {
+            this.lastError = `cancellation failed: ${(err as Error).message}`
+          }
+        }
+        entry.reject(new Error(message))
+      }
+      const onAbort = () => cancel('client aborted', 'donsetch call cancelled')
+      const finish = () => {
+        clearTimeout(entry.timer)
         signal?.removeEventListener('abort', onAbort)
-        fn(v)
       }
       const entry: Pending = {
-        resolve: (v) => {
-          clearTimeout(entry.timer)
-          finish(resolve, v)
-        },
-        reject: (e) => {
-          clearTimeout(entry.timer)
-          finish(reject, e)
-        },
-        timer: setTimeout(() => {
-          if (this.pending.delete(id)) {
-            finish(reject, new Error(`donsetch MCP request timed out after ${timeoutMs}ms: ${method}`))
-          }
-        }, timeoutMs),
-      }
-      const onAbort = (): void => {
-        if (this.pending.delete(id)) {
-          clearTimeout(entry.timer)
-          try {
-            this.write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { id, reason: 'client aborted' } })
-          } catch {
-            // Stream error handler covers the rest.
-          }
-          finish(reject, new Error('donsetch call cancelled'))
-        }
-      }
-      if (signal) {
-        if (signal.aborted) {
-          onAbort()
-          return
-        }
-        signal.addEventListener('abort', onAbort, { once: true })
+        resolve: (v) => { finish(); resolve(v) },
+        reject: (err) => { finish(); reject(err) },
+        timer: setTimeout(() => cancel('client timed out', `donsetch MCP request timed out after ${timeoutMs}ms: ${method}`), timeoutMs),
       }
       this.pending.set(id, entry)
+      signal?.addEventListener('abort', onAbort, { once: true })
       try {
         this.write({ jsonrpc: '2.0', id, method, params })
       } catch (err) {
         this.pending.delete(id)
-        clearTimeout(entry.timer)
-        finish(reject, err instanceof Error ? err : new Error(String(err)))
+        entry.reject(err instanceof Error ? err : new Error(String(err)))
       }
     })
   }
 
   /** Spawn a fresh child, handshake, and pull tools/list. */
   start(): Promise<void> {
-    if (this.running) return Promise.resolve()
-    if (this.proc !== null && !this.stopped) {
-      return Promise.reject(new Error('donsetch MCP server is still shutting down'))
-    }
-    this.stopped = false
+    if (this.starting) return this.starting
+    if (this.healthy) return Promise.resolve()
+    this.starting = this.launch().finally(() => { this.starting = null })
+    return this.starting
+  }
+
+  private launch(): Promise<void> {
     this.tools.length = 0
     this.serverVersion = null
     this.lastError = null
     this.buffer = ''
     this.stderrTail = ''
-    this.stdinError = null
 
     return new Promise((resolve, reject) => {
       let proc: ChildProcess
@@ -167,7 +155,7 @@ export class McpClient {
         // The daemon must never inherit a node test-runner context:
         // spawned inside `node --test` those vars make node children
         // behave as test processes and exit immediately.
-        const env = { ...process.env, ...this.opts.env }
+        const env = { ...daemonEnv(), ...this.opts.env }
         const underTestRunner = env.NODE_TEST_CONTEXT !== undefined || env.NODE_V8_COVERAGE !== undefined
         delete env.NODE_TEST_CONTEXT
         delete env.NODE_V8_COVERAGE
@@ -190,8 +178,17 @@ export class McpClient {
       }
       this.proc = proc
 
-      proc.stdout?.on('data', (chunk: Buffer) => {
-        this.buffer += chunk.toString()
+      const fail = (err: Error): void => {
+        if (this.proc !== proc) return
+        this.proc = null
+        this.lastError = err.message
+        this.rejectPending(err)
+        if (proc.exitCode === null && proc.signalCode === null && proc.pid) proc.kill('SIGKILL')
+      }
+      proc.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+        if (this.proc !== proc) return
+        this.buffer += chunk
+        if (this.buffer.length > MAX_RESPONSE) return fail(new Error('oversized MCP response'))
         const lines = this.buffer.split('\n')
         this.buffer = lines.pop() ?? ''
         for (const line of lines) {
@@ -204,10 +201,9 @@ export class McpClient {
             // Non-JSON on stdout is not protocol; ignore.
             continue
           }
-          if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
+          if (msg && typeof msg.id === 'number' && this.pending.has(msg.id)) {
             const entry = this.pending.get(msg.id)!
             this.pending.delete(msg.id)
-            clearTimeout(entry.timer)
             if (msg.error) {
               const message =
                 msg.error && typeof msg.error === 'object' && typeof msg.error.message === 'string'
@@ -215,50 +211,26 @@ export class McpClient {
                   : 'MCP error'
               entry.reject(new Error(message))
             } else {
-              entry.resolve(msg.result)
+              if (!msg.result || typeof msg.result !== 'object' || Array.isArray(msg.result)) {
+                entry.reject(new Error('invalid donsetch MCP response'))
+              } else {
+                entry.resolve(msg.result)
+              }
             }
           }
         }
       })
 
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        this.stderrTail = (this.stderrTail + chunk.toString()).slice(-8192)
+      proc.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+        if (this.proc === proc) this.stderrTail = (this.stderrTail + chunk).slice(-8192)
       })
-
-      const failAll = (err: Error): void => {
-        this.proc = null
-        this.lastError = err.message
-        for (const [, e] of [...this.pending]) {
-          clearTimeout(e.timer)
-          e.reject(err)
-        }
-        this.pending.clear()
-      }
-
-      proc.on('error', (err) => {
-        if (err.message.includes('ENOENT')) {
-          failAll(new Error(`donsetch binary not found at ${this.opts.cmd[0]}: ${err.message}`))
-        } else {
-          failAll(err)
-        }
-      })
-
+      proc.on('error', fail)
       proc.on('exit', (code, signal) => {
         const detail = signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`
-        const diagnostics = this.stderrTail.trim().slice(-400)
-        failAll(new Error(`donsetch MCP server exited (${detail})${diagnostics ? ` stderr: \"${diagnostics}\"` : ''}`))
+        fail(new Error(`donsetch MCP server exited (${detail})`))
       })
-
       const onStreamError = (err: NodeJS.ErrnoException): void => {
-        this.stdinError = err
-        failAll(new Error(`donsetch MCP stream error: ${err.code ?? err.message}`))
-        if (this.proc) {
-          try {
-            this.proc.kill('SIGKILL')
-          } catch {
-            // Already gone.
-          }
-        }
+        fail(new Error(`donsetch MCP stream error: ${err.code ?? err.message}`))
       }
       proc.stdin?.on('error', onStreamError)
       proc.stdout?.on('error', onStreamError)
@@ -267,11 +239,12 @@ export class McpClient {
       void this.initialize()
         .then(() => this.listTools())
         .then((tools) => {
+          if (this.proc !== proc || !tools.length) throw new Error('donsetch MCP server provided no tools')
           this.tools.push(...tools)
           resolve()
         })
         .catch((err) => {
-          failAll(err instanceof Error ? err : new Error(String(err)))
+          fail(err instanceof Error ? err : new Error(String(err)))
           reject(err instanceof Error ? err : new Error(String(err)))
         })
     })
@@ -291,11 +264,7 @@ export class McpClient {
         result && typeof result === 'object' ? ((result as Record<string, unknown>).serverInfo as Record<string, unknown> | undefined) : undefined
       const v = info && typeof info.version === 'string' ? info.version : null
       if (v !== null) this.serverVersion = v
-      try {
-        this.write({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
-      } catch {
-        // Exit handler settles the pending path.
-      }
+      this.write({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
     })
   }
 
@@ -336,60 +305,37 @@ export class McpClient {
     ) as Promise<McpResult>
   }
 
-  /** Stderr ring buffer: last 8 KiB of diagnostics, for status output. */
+  /** Bounded diagnostics for the host, never forwarded into tool errors. */
   stderrTailText(): string {
     return this.stderrTail
   }
 
-  /** Graceful shutdown: end stdin, TERM, then KILL after grace. */
-  async dispose(graceMs = 2000): Promise<void> {
-    this.stopped = true
-    const proc = this.proc
-    if (!proc) return
-    this.proc = null
-    try {
-      proc.stdin?.end()
-    } catch {
-      // Nothing to close.
-    }
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      // Already gone.
-    }
-    await new Promise((resolveTimer) =>
-      setTimeout(() => {
-        try {
-          proc.kill('SIGKILL')
-        } catch {
-          // Already gone.
-        }
-        resolveTimer(undefined)
-      }, graceMs),
-    )
-    for (const [, e] of [...this.pending]) {
-      clearTimeout(e.timer)
-      e.reject(new Error('donsetch MCP server shutting down'))
-    }
+  private rejectPending(err: Error): void {
+    for (const entry of this.pending.values()) entry.reject(err)
     this.pending.clear()
   }
 
-  /** Instant, brutal teardown for config-swap respawns. */
+  /** Close stdin first so the daemon can clean up its browser sessions. */
+  async dispose(graceMs = 2000): Promise<void> {
+    const proc = this.proc
+    if (!proc) return
+    this.proc = null
+    this.rejectPending(new Error('donsetch MCP server shutting down'))
+    if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => proc.kill('SIGKILL'), graceMs)
+      proc.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      proc.stdin?.end()
+    })
+  }
+
   kill(): void {
     const proc = this.proc
     this.proc = null
-    this.stopped = false
-    if (proc) {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // Already gone.
-      }
-    }
-    for (const [, e] of [...this.pending]) {
-      clearTimeout(e.timer)
-      e.reject(new Error('donsetch MCP server restarted'))
-    }
-    this.pending.clear()
+    this.rejectPending(new Error('donsetch MCP server restarted'))
+    if (proc?.pid) proc.kill('SIGKILL')
   }
 }

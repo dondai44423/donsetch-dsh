@@ -11,14 +11,14 @@ export const PLUGIN_VERSION = '1.1.4';
  * the floor, not a ceiling. Bump on donsetch patch releases when the
  * plugin wants a newer baseline.
  */
-export const PINNED_DONSETCH_VERSION = '5.7.17';
+export const PINNED_DONSETCH_VERSION = '5.8.0';
 /** Archive digests for the baseline, refreshed by the pin workflow. */
 export const PINNED_ARCHIVES = {
-    'darwin-arm64': 'd339b6376d7f4833675d6c46bde6c0b92a2e53e54c942f2764b98d9fa2e6700f',
-    'darwin-x64': '237f4f1a698118d1c65e8d744b5044cf741c7b37e8f882e7e3c1776dca106f2a',
-    'linux-arm64': 'db7e81d3547b0e8f73a3ac540cd56d1e7943c0be9c2a0cdf7fbad5370f7c8243',
-    'linux-x64': '4bb363c6c10dcedf9d9a0006879d7c097d88d6f817d5449150b7bb2672052c05',
-    'win32-x64': '68d0684aed1a0361a30c9488741e9df346eaeee90566a4e9b98b650049f855c2',
+    'darwin-arm64': '44a7c74623315bab1e58958c3ec5e73e7b0c00ae249aa023151fd3d08ab1a79b',
+    'darwin-x64': 'b21f9294cd131af4ce5a1d0c1eb3c064dbc890972867cb6299be9b13b004a497',
+    'linux-arm64': 'c8579a01f1bdcb7fbd34cbb738b32cee2a945e170cbd190ec49e05ce6e02ee9e',
+    'linux-x64': 'e6458f74be0d65c1590ec3df9e932b15688fe4dc53c2ebfbdc18daad0f4a858c',
+    'win32-x64': '50d6c569ffdd47bcb1fa7d2e3cc3bec8d01fe2d52f9771ed65b0a392e2d8d925',
 };
 /** All-numeric characters, base-independent digit check. */
 function isDigit(ch) {

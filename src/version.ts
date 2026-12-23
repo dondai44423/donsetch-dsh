@@ -13,15 +13,15 @@ export const PLUGIN_VERSION = '1.1.4'
  * the floor, not a ceiling. Bump on donsetch patch releases when the
  * plugin wants a newer baseline.
  */
-export const PINNED_DONSETCH_VERSION = '5.8.0'
+export const PINNED_DONSETCH_VERSION = '5.8.1'
 
 /** Archive digests for the baseline, refreshed by the pin workflow. */
 export const PINNED_ARCHIVES: Readonly<Record<string, string>> = {
-  'darwin-arm64': '44a7c74623315bab1e58958c3ec5e73e7b0c00ae249aa023151fd3d08ab1a79b',
-  'darwin-x64': 'b21f9294cd131af4ce5a1d0c1eb3c064dbc890972867cb6299be9b13b004a497',
-  'linux-arm64': 'c8579a01f1bdcb7fbd34cbb738b32cee2a945e170cbd190ec49e05ce6e02ee9e',
-  'linux-x64': 'e6458f74be0d65c1590ec3df9e932b15688fe4dc53c2ebfbdc18daad0f4a858c',
-  'win32-x64': '50d6c569ffdd47bcb1fa7d2e3cc3bec8d01fe2d52f9771ed65b0a392e2d8d925',
+  'darwin-arm64': 'de24a7296672c7bb580b07f3479ce54788382d547ee88f7a68e45f0082803111',
+  'darwin-x64': '96d2a2a4e19d524f267cf170c2e6b77e2af3ab2b3669740744b6cdb8ad3debf2',
+  'linux-arm64': 'f88f53fc698f0d7f283d6f264569d5d490edb5dd4e72fd469b2e3adce0b25696',
+  'linux-x64': '8b3c5611a9ee2fa7762f7e8289c1cd74deb30a4c52aba65a6815061e6526addb',
+  'win32-x64': '5f8acfbdf8dadaa10c1d2a42dbdae49a0b6d0d3033a31985b0e131b66018b248',
 }
 
 export interface Semver {

@@ -11,7 +11,7 @@ export declare const PLUGIN_VERSION = "1.1.5";
  * the floor, not a ceiling. Bump on donsetch patch releases when the
  * plugin wants a newer baseline.
  */
-export declare const PINNED_DONSETCH_VERSION = "5.8.1";
+export declare const PINNED_DONSETCH_VERSION = "5.8.3";
 /** Archive digests for the baseline, refreshed by the pin workflow. */
 export declare const PINNED_ARCHIVES: Readonly<Record<string, string>>;
 export interface Semver {

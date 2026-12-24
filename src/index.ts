@@ -13,7 +13,7 @@ import { existsSync, unwatchFile, watchFile } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
-import { acceptUpdate, cacheDir, resolveBinary, type ResolvedBinary, type UpdateChannel } from './binary.js'
+import { acceptUpdate, cacheDir, holdBinary, installedVersions, pruneOldVersions, resolveBinary, type ResolvedBinary, type UpdateChannel } from './binary.js'
 import { daemonCommand, McpClient, type McpResult } from './mcp.js'
 import { callKind, callTitle, firstLine, isValidPrefix, publicToolName, specToJsonSchema, toDshSpec, truncate } from './schemas.js'
 import { startUpdates } from './updates.js'
@@ -33,6 +33,8 @@ export interface DonsetchConfig {
   autoUpdate?: boolean
   /** Minimum gap between update checks, hours. Default 24. */
   updateIntervalHours?: number
+  /** Newest accepted binary versions to retain, 1 to 5. Default 2. */
+  keepBinaryVersions?: number
   /** Per-call MCP timeout, ms. Default 180000. */
   callTimeoutMs?: number
   /** Initialize + tools/list timeout, ms. Default 20000. */
@@ -48,6 +50,7 @@ interface ResolvedConfig {
   channel: UpdateChannel
   autoUpdate: boolean
   updateIntervalHours: number
+  keepBinaryVersions: number
   callTimeoutMs: number
   bootTimeoutMs: number
   fallbackToPath: boolean
@@ -153,11 +156,18 @@ function resolveConfig(raw: DonsetchConfig): ResolvedConfig {
   for (const key of ['autoUpdate', 'fallbackToPath'] as const) {
     if (raw[key] !== undefined && typeof raw[key] !== 'boolean') throw new Error(`${key} must be a boolean`)
   }
+  const override = process.env.DONSETCH_DSH_KEEP_BINARIES?.trim()
+  const { keepBinaryVersions = 2 } = raw
+  const keep = override === undefined ? keepBinaryVersions : Number(override)
+  if (typeof keep !== 'number' || !Number.isInteger(keep) || keep < 1 || keep > 5) {
+    throw new Error('keepBinaryVersions (DONSETCH_DSH_KEEP_BINARIES) must be an integer from 1 to 5')
+  }
   const autoUpdate = !process.env.DONSETCH_BIN?.trim() && process.env.DONSETCH_DSH_AUTOUPDATE !== 'off' && (raw.autoUpdate ?? true)
   return {
     toolPrefix: prefix,
     channel,
     autoUpdate,
+    keepBinaryVersions: keep,
     updateIntervalHours: clampInt(raw.updateIntervalHours, 1, 24 * 30, 24),
     callTimeoutMs: clampInt(raw.callTimeoutMs, 5000, 900_000, 180_000),
     bootTimeoutMs: clampInt(raw.bootTimeoutMs, 5000, 120_000, 20_000),
@@ -199,6 +209,7 @@ export function donsetchKeysPath(): string {
 interface BootedState {
   bin: ResolvedBinary
   client: McpClient
+  release?: () => void
 }
 
 /**
@@ -318,7 +329,13 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
   let activeCalls = 0
   let onIdle: (() => void) | undefined
   let disposed = false
+  let cleanupError: string | null = null
   let reloadError: string | null = null
+
+  function cleanupWarning(message: string): void {
+    cleanupError = message
+    warn(message)
+  }
 
   function makeSearchProvider(): WebSearchProvider {
     return {
@@ -396,7 +413,7 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
     const def: ToolDefinition = {
       name: publicToolName(config.toolPrefix, 'status') ?? `${config.toolPrefix}_status`,
       description:
-        'DonSeTch status and self-diagnostics: binary version, daemon state, update checks and errors, registered tools, registration failures, provider keys file, config file path, and the output of `donsetch doctor`. Read this when a donsetch_* tool fails or is missing.',
+        'DonSeTch status and self-diagnostics: binary version, cache retention, daemon state, update checks and errors, registered tools, registration failures, provider keys file, config file path, and the output of `donsetch doctor`. Read this when a donsetch_* tool fails or is missing.',
       // register() does not compile parameters: it copies them onto the
       // model request verbatim, so this must already be a JSON Schema
       // document (a bare `{}` is not one either).
@@ -409,6 +426,7 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
           bootError = booted.client.lastError ?? 'daemon stopped'
         }
         lines.push(`DonSeTch plugin status: ${status}`)
+        lines.push(`plugin version: ${PLUGIN_VERSION}`)
         if (status === 'ready') {
           lines.push('state: daemon running and healthy')
         } else if (status === 'degraded') {
@@ -432,6 +450,14 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
           for (const failure of registrationFailures) lines.push(`  - ${failure}`)
         }
         lines.push(`binary cache: ${cacheDir()}`)
+        try {
+          const policy = booted?.bin.source === 'path' ? 'cleanup off for external binary'
+            : `keep ${config.keepBinaryVersions} newest plus active versions`
+          lines.push(`cached versions: ${installedVersions().length} (${policy})`)
+        } catch (err) {
+          lines.push(`cached versions: unavailable (${(err as Error).message})`)
+        }
+        if (cleanupError) lines.push(`last cache warning: ${cleanupError}`)
         lines.push(`pinned release: v${config.pinnedVersion}`)
         lines.push(...updateStatus())
         if (booted) {
@@ -568,8 +594,10 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
       fresh.kill()
       onIdle?.()
     }
+    const release = bin.source === 'release' ? await holdBinary(bin.version, signal, cleanupWarning) : undefined
     signal.addEventListener('abort', abort, { once: true })
     try {
+      signal.throwIfAborted()
       await fresh.start()
       if (bin.source === 'release' && (!fresh.serverVersion || compareSemver(fresh.serverVersion, bin.version) !== 0)) {
         throw new Error(`expected donsetch v${bin.version}, got ${fresh.serverVersion ?? 'no version'}`)
@@ -593,17 +621,23 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
         else clearTools()
         throw err
       }
-      booted = { bin, client: fresh }
+      booted = { bin, client: fresh, release }
       bootError = null
       status = bin.source === 'path' || bin.fallback ? 'degraded' : 'ready'
     } catch (err) {
       await fresh.dispose(500)
+      release?.()
       throw err
     } finally {
       signal.removeEventListener('abort', abort)
     }
     log(`ready: donsetch v${fresh.serverVersion ?? '?'} via ${bin.source}, ${registeredNames.size} tools as ${config.toolPrefix}_*`)
     await old?.client.dispose(1500)
+    old?.release?.()
+    if (!disposed && bin.source === 'release') {
+      const removed = await pruneOldVersions(config.keepBinaryVersions, [bin.version], cleanupWarning)
+      if (removed.length) log(`pruned old donsetch binaries: ${removed.join(', ')}`)
+    }
   }
 
   function queueBoot(update?: ResolvedBinary): Promise<void> {
@@ -708,9 +742,10 @@ export function apply(ctx: Context, rawConfig: DonsetchConfig = {}): { dispose()
     lifetime.abort()
     clearTools()
     for (const dispose of cleanup.splice(0)) dispose()
-    const client = booted?.client
+    const current = booted
     booted = null
-    await client?.dispose(1500)
+    await current?.client.dispose(1500)
+    current?.release?.()
   }
 
   ctx.effect(() => {

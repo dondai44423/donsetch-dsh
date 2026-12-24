@@ -1,11 +1,12 @@
 /** Resolve, verify and install native releases without blocking the harness. */
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { extract } from './archive.js';
+import { extract, isReleaseFile } from './archive.js';
 import { get, getText } from './http.js';
 import { canonicalVersion, compareSemver, isNewer, parseSemver, PINNED_ARCHIVES, PINNED_DONSETCH_VERSION, versionString } from './version.js';
 const REPO = 'dondai44423/donsetch';
@@ -74,7 +75,7 @@ export function installedVersions() {
         const parsed = parseSemver(entry);
         if (parsed === null || entry !== versionString(parsed))
             continue;
-        if (!cached(entry) || existsSync(join(root, entry, '.pending')))
+        if (!cached(entry) || lstatSync(join(root, entry, '.pending'), { throwIfNoEntry: false }))
             continue;
         out.push(parsed);
     }
@@ -197,6 +198,24 @@ function isStaleLock(lock, ownerFile) {
         return false;
     }
 }
+function tryLock(dir) {
+    const lock = join(dir, '.install.lock');
+    try {
+        mkdirSync(lock);
+    }
+    catch (err) {
+        if (err.code === 'EEXIST')
+            return false;
+        throw err;
+    }
+    try {
+        writeFileSync(join(lock, 'owner.pid'), `${process.pid}\n`);
+    }
+    catch {
+        // Best-effort owner stamp; age check still covers unlabeled locks.
+    }
+    return true;
+}
 async function acquireLock(dir, timeoutMs, signal) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const lock = join(dir, '.install.lock');
@@ -204,42 +223,124 @@ async function acquireLock(dir, timeoutMs, signal) {
     const start = Date.now();
     for (;;) {
         signal?.throwIfAborted();
-        try {
-            mkdirSync(lock);
-            try {
-                writeFileSync(ownerFile, `${process.pid}\n`);
-            }
-            catch {
-                // Best-effort owner stamp; age check still covers unlabeled locks.
-            }
+        if (tryLock(dir))
             return;
+        if (Date.now() - start > timeoutMs) {
+            throw new Error('timed out waiting for another donsetch install to finish (stale lock?)');
         }
-        catch (err) {
-            if (err.code !== 'EEXIST')
-                throw err;
-            if (Date.now() - start > timeoutMs) {
-                throw new Error('timed out waiting for another donsetch install to finish (stale lock?)');
+        if (isStaleLock(lock, ownerFile)) {
+            // Rename atomically before removing so two waiters racing to reap the
+            // same stale lock cannot delete a fresh lock acquired by the other.
+            const graveyard = join(dir, `.install.lock.reap-${process.pid}-${Date.now()}`);
+            try {
+                renameSync(lock, graveyard);
+                rmSync(graveyard, { recursive: true, force: true });
             }
-            if (isStaleLock(lock, ownerFile)) {
-                // Rename atomically before removing so two waiters racing to reap the
-                // same stale lock cannot delete a fresh lock acquired by the other.
-                const graveyard = join(dir, `.install.lock.reap-${process.pid}-${Date.now()}`);
-                try {
-                    renameSync(lock, graveyard);
-                    rmSync(graveyard, { recursive: true, force: true });
-                }
-                catch (err) {
-                    if (err.code !== 'ENOENT')
-                        throw err;
-                }
-                continue;
+            catch (err) {
+                if (err.code !== 'ENOENT')
+                    throw err;
             }
-            await sleep(100, undefined, { signal });
+            continue;
         }
+        await sleep(100, undefined, { signal });
     }
 }
 function releaseLock(dir) {
     rmSync(join(dir, '.install.lock'), { recursive: true, force: true });
+}
+/** Mark a daemon before startup, including during its handshake. The short
+ * bin lock coordinates profiles without waiting for another host's download. */
+export async function holdBinary(version, signal, warn) {
+    const dir = join(cacheDir(), 'bin');
+    const file = join(binDir(version), `.in-use-${process.pid}-${randomUUID()}`);
+    try {
+        if (!lstatSync(dir).isDirectory())
+            throw new Error('binary directory is a link');
+        await acquireLock(dir, 1000, signal);
+        try {
+            if (!cached(version))
+                throw new Error('binary no longer in cache');
+            writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+        }
+        finally {
+            releaseLock(dir);
+        }
+    }
+    catch (err) {
+        // A read-only cache can still serve tools.
+        warn(`could not mark v${version} in use: ${err.message}`);
+        return () => { };
+    }
+    return () => {
+        try {
+            rmSync(file, { force: true });
+        }
+        catch (err) {
+            warn(`could not release v${version}: ${err.message}`);
+        }
+    };
+}
+function removable(dir) {
+    // A pending marker, per-version lock, link, or user file vetoes deletion.
+    return readdirSync(dir, { withFileTypes: true }).every(entry => {
+        if (!entry.isFile())
+            return false;
+        if (isReleaseFile(entry.name))
+            return true;
+        const owner = /^\.in-use-([1-9]\d*)-[0-9a-f-]{36}$/.exec(entry.name);
+        return owner !== null && !isProcessAlive(Number(owner[1]));
+    });
+}
+async function removeOldInstalls(dir, keep, protect, warn) {
+    const versions = installedVersions().map(versionString).sort(compareSemver).reverse();
+    const removed = [];
+    for (const version of versions.slice(keep)) {
+        if (protect.includes(version))
+            continue;
+        try {
+            const path = join(dir, version);
+            if (!removable(path))
+                continue;
+            await fs.rm(path, { recursive: true });
+            removed.push(version);
+        }
+        catch (err) {
+            warn(`could not prune v${version}: ${err.message}`);
+        }
+    }
+    return removed;
+}
+/** Prune only accepted downloads after activation. Skip busy caches rather
+ * than queuing behind a download. A failed deletion must not undo a switch. */
+export async function pruneOldVersions(keep, protect, warn) {
+    const root = cacheDir();
+    const dir = join(root, 'bin');
+    const locks = [];
+    try {
+        if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
+            return [];
+        // Exclude both downloads and new users of an existing installation.
+        for (const path of [root, dir]) {
+            if (!tryLock(path))
+                return [];
+            locks.unshift(path);
+        }
+        return await removeOldInstalls(dir, keep, protect, warn);
+    }
+    catch (err) {
+        warn(`binary cleanup failed: ${err.message}`);
+        return [];
+    }
+    finally {
+        for (const path of locks) {
+            try {
+                releaseLock(path);
+            }
+            catch (err) {
+                warn(`could not unlock binary cache: ${err.message}`);
+            }
+        }
+    }
 }
 /** Verify before extraction. A failed or interrupted update stays invisible to ordinary boots. */
 export async function downloadBinary(version, options = {}) {

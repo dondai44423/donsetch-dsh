@@ -7,10 +7,10 @@
 With `dsh` and `pnpm` on your PATH, run this command for the web profile.
 
 ```bash
-dsh plugin --profile web add https://github.com/dondai44423/donsetch-dsh/releases/download/v1.1.4/dsh-external-donsetch-1.1.4.tgz
+dsh plugin --profile web add https://github.com/dondai44423/donsetch-dsh/releases/download/v1.1.5/dsh-external-donsetch-1.1.5.tgz
 ```
 
-Restart `dsh web` once to load the plugin. For a different profile, replace `web` with its name and restart that host. Run `donsetch_status` to see the running version, registered tools, update schedule and any errors.
+Restart `dsh web` once to load the plugin. For a different profile, replace `web` with its name and restart that host. Run `donsetch_status` to check the plugin and binary versions, cache count, registered tools, update schedule and any errors.
 
 The plugin downloads the native program at startup. Release builds cover Linux x64 and arm64 with glibc 2.35 or newer, macOS arm64 and x64, and Windows x64. For an existing installation, set `DONSETCH_BIN` to the executable before starting the harness.
 
@@ -36,6 +36,14 @@ Downloads use the release's SHA-256 checksum and, when available, GitHub's archi
 
 `donsetch_status` shows the last and next check, latest known release, pending update and last failure. `DONSETCH_DSH_AUTOUPDATE=off` disables background checks. The initial install can still download the baseline. Set `DONSETCH_BIN` to use a specific local executable and skip both downloads and automatic updates.
 
+### Binary cache
+
+After a successful start or update, the plugin keeps the two newest accepted versions by default. It waits for calls to finish and the previous daemon to exit before cleanup. A failed update leaves the working installation in place.
+
+Profiles sharing a cache on the same host can keep older versions in use. Upgrade and restart each profile so it can mark its active version. Use separate caches for containers with separate process namespaces. Cleanup skips pending installs, incomplete folders, links and directories with extra files. A busy cache or file is retried on the next successful start or update.
+
+Check `cached versions` in `donsetch_status` for the accepted count and retention setting. The plugin logs removed versions and reports cleanup errors in status. Disabling update checks still allows startup cleanup. A plugin running an external binary through `DONSETCH_BIN` or PATH skips cleanup.
+
 ## Configuration
 
 The plugin watches the CLI's `donsetch.toml` or the file selected by `DONSETCH_CONFIG`. Changes take effect between calls. DonSeTch reads provider keys before a search. Use the [CLI setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) to configure them.
@@ -46,6 +54,7 @@ Override plugin options in the profile's `cordis.patch.yml`. For the web profile
 - id: donsetch
   config:
     updateIntervalHours: 12
+    keepBinaryVersions: 2
     channel: stable
 ```
 
@@ -55,6 +64,7 @@ Override plugin options in the profile's `cordis.patch.yml`. For the web profile
 | `channel` | `stable` | `latest` also considers prereleases. |
 | `autoUpdate` | `true` | Check for newer binaries in the background. |
 | `updateIntervalHours` | `24` | Time between successful checks, from 1 to 720 hours. |
+| `keepBinaryVersions` | `2` | Keep the newest 1 to 5 accepted versions, plus any still in use. Set `DONSETCH_DSH_KEEP_BINARIES` to override the profile. |
 | `callTimeoutMs` | `180000` | Default call timeout. Tool deadlines take precedence with time for the reply. |
 | `bootTimeoutMs` | `20000` | Timeout for each of initialization and tool discovery. |
 | `fallbackToPath` | `true` | If the baseline download fails, try an older cached version, then `donsetch` on PATH. Status reports degraded operation. |

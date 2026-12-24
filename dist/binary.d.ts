@@ -29,6 +29,12 @@ export interface DownloadOptions {
 }
 export declare function acceptUpdate(version: string): void;
 export declare function resolveBinary(pinned: string, allowPathFallback: boolean, options?: DownloadOptions): Promise<ResolvedBinary>;
+/** Mark a daemon before startup, including during its handshake. The short
+ * bin lock coordinates profiles without waiting for another host's download. */
+export declare function holdBinary(version: string, signal: AbortSignal, warn: (message: string) => void): Promise<() => void>;
+/** Prune only accepted downloads after activation. Skip busy caches rather
+ * than queuing behind a download. A failed deletion must not undo a switch. */
+export declare function pruneOldVersions(keep: number, protect: string[], warn: (message: string) => void): Promise<string[]>;
 /** Verify before extraction. A failed or interrupted update stays invisible to ordinary boots. */
 export declare function downloadBinary(version: string, options?: DownloadOptions): Promise<string>;
 export type UpdateChannel = 'stable' | 'latest';

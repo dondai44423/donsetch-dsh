@@ -17,6 +17,8 @@ export interface DonsetchConfig {
     autoUpdate?: boolean;
     /** Minimum gap between update checks, hours. Default 24. */
     updateIntervalHours?: number;
+    /** Newest accepted binary versions to retain, 1 to 5. Default 2. */
+    keepBinaryVersions?: number;
     /** Per-call MCP timeout, ms. Default 180000. */
     callTimeoutMs?: number;
     /** Initialize + tools/list timeout, ms. Default 20000. */

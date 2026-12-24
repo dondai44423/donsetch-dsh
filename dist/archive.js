@@ -19,6 +19,10 @@ const FILES = new Set([
     'vcruntime140.dll',
     'vcruntime140_1.dll',
 ]);
+/** Only these files belong to a managed installation. */
+export function isReleaseFile(name) {
+    return FILES.has(name);
+}
 const MAX_UNPACKED = 512 * 1024 * 1024;
 function octal(field) {
     const text = field

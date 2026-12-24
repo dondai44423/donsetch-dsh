@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 
 import { apply } from '../dist/index.js'
-import { binaryAt, checkForUpdate, installedVersions, PLATFORM, resolveBinary } from '../dist/binary.js'
+import { binaryAt, checkForUpdate, installedVersions, PLATFORM, pruneOldVersions, resolveBinary } from '../dist/binary.js'
 import { startUpdates } from '../dist/updates.js'
 
 const delay = globalThis.setTimeout
@@ -71,6 +72,7 @@ async function fixture(t) {
     DONSETCH_DSH_AUTOUPDATE: undefined,
     DONSETCH_BIN: undefined,
     DONSETCH_DSH_CHANNEL: undefined,
+    DONSETCH_DSH_KEEP_BINARIES: undefined,
     DONSETCH_DSH_PREFIX: undefined,
     DONSETCH_CONFIG: undefined,
     DONSETCH_NO_CONFIG_FILE: undefined,
@@ -181,7 +183,13 @@ function serveUpdate(f, version, { omitScreenshot = false } = {}) {
 
 function start(f, options = {}) {
   const tools = new Map()
+  f.logs = []
   const ctx = {
+    logger: {
+      info: (msg) => f.logs.push(msg),
+      warn: (msg) => f.logs.push(msg),
+      error: (msg) => f.logs.push(msg),
+    },
     effect(run) {
       run()
     },
@@ -309,4 +317,158 @@ test('both opt-out modes make no release API calls and start exactly one daemon'
   assert.match(await f.status(), /auto-update: off/)
   assert.equal(readFileSync(f.bootLog, 'utf8'), 'boot\nboot\n')
   assert.deepEqual(f.requests, [])
+})
+
+function seed(version) {
+  const path = binaryAt(version)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, 'old', { mode: 0o755 })
+}
+
+test('a successful boot trims an existing cache and reports the retained count', posix, async (t) => {
+  const f = await fixture(t)
+  serveUpdate(f, '5.5.10')
+  for (const v of ['5.4.10', '5.4.9', '5.4.8']) seed(v)
+  start(f, { autoUpdate: false })
+  await until(() => f.logs.some(line => line.includes('pruned')))
+  assert.equal(await f.echo(), 'echo:ok')
+  assert.deepEqual(readdirSync(join(f.home, 'bin')).sort(), ['5.4.10', '5.5.7'])
+  assert.match(await f.status(), /cached versions: 2 .*keep 2/)
+  assert.ok(f.logs.some(line => line.includes('pruned') && line.includes('5.4.9') && line.includes('5.4.8')))
+})
+
+test('keep one waits for the active search and successful replacement before cleanup', posix, async (t) => {
+  const f = await fixture(t)
+  serveUpdate(f, '5.5.10')
+  f.hold = true
+  process.env.DONSETCH_DSH_KEEP_BINARIES = '1'
+  start(f, { keepBinaryVersions: 5 })
+  await until(() => f.send)
+  const search = f.provider.search({ query: 'wait' })
+  await until(() => existsSync(f.searchLog))
+  f.send()
+  await until(async () => (await f.status()).includes('waiting for a safe restart'))
+  assert.ok(existsSync(binaryAt('5.5.7')))
+  writeFileSync(f.releaseSearch, '')
+  assert.equal((await search).sources.length, 2)
+  await until(async () => (await f.status()).includes('auto-update: idle'))
+  assert.deepEqual(readdirSync(join(f.home, 'bin')), ['5.5.10'])
+  assert.match(await f.status(), /cached versions: 1 .*keep 1/)
+  assert.equal(await f.echo(), 'echo:ok')
+})
+
+test('shared cache keeps another live profile until it stops', posix, async (t) => {
+  const f = await fixture(t)
+  serveUpdate(f, '5.5.10')
+  start(f, { autoUpdate: false })
+  const first = f.handle
+  t.after(() => first.dispose())
+  await until(() => f.logs.some(line => line.includes('ready:')))
+  const echo = f.echo
+  start(f, { keepBinaryVersions: 1 })
+  await until(async () => (await f.status()).includes('auto-update: idle'))
+  assert.ok(existsSync(binaryAt('5.5.7')))
+  assert.equal(await echo(), 'echo:ok')
+  await first.dispose()
+  await f.handle.dispose()
+  start(f, { autoUpdate: false, keepBinaryVersions: 1 })
+  await until(() => f.logs.some(line => line.includes('pruned')))
+  assert.equal(await f.echo(), 'echo:ok')
+  assert.equal(existsSync(binaryAt('5.5.7')), false)
+})
+
+test('cleanup considers only complete canonical installs and honors locks and protection', async (t) => {
+  const f = await fixture(t)
+  const bin = join(f.home, 'bin')
+  const exe = basename(binaryAt('1.0.0'))
+  const keep = ['3.0.0', '2.0.0', '1.0.0', '1.1.0', '1.2.0', '1.3.0', '9.0.0']
+  for (const version of [...keep, '1.4.0', '2.0.0-rc.10']) seed(version)
+  for (const version of ['9.0.0', '1.1.0']) writeFileSync(join(bin, version, '.pending'), '')
+  mkdirSync(join(bin, '1.2.0', '.install.lock'))
+  writeFileSync(join(bin, '1.3.0', 'personal.txt'), 'keep')
+  for (const name of ['v1.0.1', '01.0.1', 'notes', '1.0.1-RC']) {
+    mkdirSync(join(bin, name))
+    writeFileSync(join(bin, name, exe), 'untouched', { mode: 0o755 })
+    keep.push(name)
+  }
+  mkdirSync(join(bin, '1.0.2'))
+  keep.push('1.0.2')
+  if (process.platform !== 'win32') {
+    symlinkSync(join(bin, '1.4.0'), join(bin, '1.0.3'))
+    mkdirSync(join(bin, '1.0.4'))
+    symlinkSync(binaryAt('3.0.0'), binaryAt('1.0.4'))
+    mkdirSync(join(bin, '1.0.5'))
+    writeFileSync(binaryAt('1.0.5'), 'not executable', { mode: 0o600 })
+    keep.push('1.0.3', '1.0.4', '1.0.5')
+  }
+  const lock = join(f.home, '.install.lock')
+  mkdirSync(lock)
+  assert.deepEqual(await pruneOldVersions(2, ['1.0.0'], assert.fail), [])
+  assert.ok(existsSync(binaryAt('1.4.0')))
+  rmSync(lock, { recursive: true })
+  assert.deepEqual(await pruneOldVersions(2, ['1.0.0'], assert.fail), ['2.0.0-rc.10', '1.4.0'])
+  assert.deepEqual(readdirSync(bin).sort(), keep.sort())
+})
+
+test('cleanup skips a linked binary root', { skip: process.platform === 'win32' }, async (t) => {
+  const f = await fixture(t)
+  mkdirSync(join(f.home, 'other'))
+  symlinkSync(join(f.home, 'other'), join(f.home, 'bin'))
+  seed('1.0.0')
+  seed('2.0.0')
+  assert.deepEqual(await pruneOldVersions(1, [], assert.fail), [])
+  assert.ok(existsSync(binaryAt('1.0.0')))
+})
+
+test('a busy file leaves tools ready, reports the failure and retries on next boot', posix, async (t) => {
+  const f = await fixture(t)
+  serveUpdate(f, '5.5.10')
+  seed('5.5.6')
+  const failure = t.mock.method(fs, 'rm', async () => { throw new Error('busy file') })
+  start(f, { autoUpdate: false, keepBinaryVersions: 1 })
+  await until(async () => (await f.status()).includes('last cache warning: could not prune v5.5.6: busy file'))
+  assert.equal(await f.echo(), 'echo:ok')
+  assert.ok(existsSync(binaryAt('5.5.6')))
+  await f.handle.dispose()
+  failure.mock.restore()
+  start(f, { autoUpdate: false, keepBinaryVersions: 1 })
+  await until(() => f.logs.some(line => line.includes('pruned')))
+  assert.equal(existsSync(binaryAt('5.5.6')), false)
+})
+
+test('a rejected replacement leaves the accepted version and pending files intact', posix, async (t) => {
+  const f = await fixture(t)
+  serveUpdate(f, '5.5.9')
+  f.hold = true
+  start(f, { keepBinaryVersions: 1 })
+  await until(() => f.send)
+  seed('5.5.6')
+  f.send()
+  await until(async () => (await f.status()).includes('expected donsetch v5.5.10'))
+  assert.ok(existsSync(join(dirname(binaryAt('5.5.10')), '.pending')))
+  assert.ok(existsSync(binaryAt('5.5.6')))
+  assert.equal(await f.echo(), 'echo:ok')
+})
+
+test('invalid retention settings are rejected before touching the cache', async (t) => {
+  const f = await fixture(t)
+  for (const keepBinaryVersions of [0, 6, 1.5, '2', null]) {
+    start(f, { keepBinaryVersions })
+    assert.match(f.logs.join(), /keepBinaryVersions/)
+  }
+  process.env.DONSETCH_DSH_KEEP_BINARIES = '2x'
+  start(f)
+  assert.match(f.logs.join(), /KEEP_BINARIES/)
+  assert.deepEqual(readdirSync(f.home), [])
+})
+
+test('an external binary leaves the managed cache alone', posix, async (t) => {
+  const f = await fixture(t)
+  serveUpdate(f, '5.5.10')
+  seed('5.5.6')
+  process.env.DONSETCH_BIN = binaryAt('5.5.7')
+  start(f, { keepBinaryVersions: 1 })
+  await until(async () => (await f.status()).includes('cleanup off for external binary'))
+  assert.ok(existsSync(binaryAt('5.5.6')))
+  assert.equal(await f.echo(), 'echo:ok')
 })
